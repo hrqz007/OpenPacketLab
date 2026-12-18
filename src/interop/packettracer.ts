@@ -11,8 +11,10 @@ import { Switch } from "../engine/devices/switch";
 import { Host } from "../engine/devices/host";
 import { IosDevice } from "../engine/devices/ios";
 import { CliSession } from "../engine/cli/session";
+import { expandVlans } from "../engine/cli/parser";
 import { decodePacketTracer } from "./pktcodec";
 import { child, descendants, kids, parseXml, textAt, type XNode } from "./xml";
+import { associateWireless, type WirelessObservation } from "./wireless";
 
 export interface ImportReport {
   sourceVersion: string;
@@ -26,6 +28,8 @@ export interface ImportReport {
   physicalPorts?: Record<string, Record<string, string>>;
   /** Ambiguous client flags. Local option values must not be copied into the public report. */
   dhcpCandidates: { device: string; evidence?: { gateway: string; dns: string } }[];
+  /** Conditional associations do not count towards physical cable coverage. */
+  wireless: WirelessObservation[];
   notes: string[];
 }
 
@@ -301,6 +305,51 @@ function applyIos(dev: IosDevice, cfg: string[], map: Map<string, string>, repor
 
 // ------------------------------------------------------------------ import
 
+// The interactive CLI's base tree has one priority. In imported PVST labs
+// different VLANs can deliberately elect opposite distribution switches.
+// Reconstruct the explicit instances on every participating bridge, including
+// switches with default priority. Never derive a root from the expected route.
+function importPvst(net: Network, entries: PtDevice[], report: ImportReport) {
+  const instances = new Set<number>();
+  const switches = new Map<Switch, Map<number, number>>();
+  for (const d of entries) {
+    const sw = net.devices.get("pt" + d.index);
+    if (!(sw instanceof Switch)) continue;
+    const priorities = new Map<number, number>();
+    switches.set(sw, priorities);
+    const addr = textAt(d.engine, "BUILD_IN_ADDR");
+    if (isValidMac(addr)) {
+      const mac = normalizeMac(addr);
+      if (mac !== "00:00:00:00:00:00" && !(parseInt(mac.slice(0, 2), 16) & 1)) {
+        sw.cfg.stp.bridgeMac = mac;
+        reserveMac(mac);
+      }
+    }
+    for (const line of d.running.length ? d.running : d.startup) {
+      const m = /^spanning-tree vlan (\d{1,4}(?:[-,]\d{1,4})*) (?:priority (\d{1,5})|root (primary|secondary))$/i.exec(line.trim());
+      if (!m || m[1].length > 256) continue;
+      const priority = m[2] ? Number(m[2]) : m[3].toLowerCase() === "primary" ? 24576 : 28672;
+      if (priority % 4096 || priority > 61440) continue;
+      for (const vlan of expandVlans(m[1])) {
+        if (vlan < 1 || vlan > 4094) continue;
+        priorities.set(vlan, priority);
+        instances.add(vlan);
+        if (instances.size > 64) {
+          report.notes.push("PVST exceeds the 64-instance teaching limit. Per-VLAN forwarding is unverified.");
+          return;
+        }
+      }
+    }
+  }
+  if (!instances.size) return;
+  for (const [sw, priorities] of switches) {
+    sw.cfg.stp.priority = priorities.get(1) ?? 32768;
+    const table: Record<number, number> = {};
+    for (const vlan of instances) if (vlan in sw.cfg.vlans) table[vlan] = priorities.get(vlan) ?? 32768;
+    sw.cfg.stp.vlanPriorities = table;
+  }
+}
+
 // Evaluate after matching links and reading *all* pools, including those stored
 // after the host. A stale client map alone must never override a static address.
 function recoverClients(net: Network, candidates: { host: Host; entry: PtDevice; port: XNode }[], report: ImportReport, mode: ImportOptions["tryAmbiguousDhcp"]) {
@@ -333,7 +382,7 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
   const pt = child(root, "PACKETTRACER5") ?? root.children[0];
   const network = child(pt, "NETWORK");
   if (!network) throw new Error("The file has no network in it.");
-  const report: ImportReport = { sourceVersion: textAt(pt, "VERSION"), devices: 0, links: 0, configLines: 0, skippedDevices: [], skippedLinks: [], unsupportedCommands: [], dhcpCandidates: [], notes: [] };
+  const report: ImportReport = { sourceVersion: textAt(pt, "VERSION"), devices: 0, links: 0, configLines: 0, skippedDevices: [], skippedLinks: [], unsupportedCommands: [], dhcpCandidates: [], wireless: [], notes: [] };
   const candidates: { host: Host; entry: PtDevice; port: XNode }[] = [];
   const ptDevices = readDevices(network);
   const ptLinks = readLinks(network);
@@ -400,7 +449,6 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
 
     if (dev instanceof ImportBoundary) {
       dev.setPorts(linkPorts);
-      report.notes.push(id + ": wired topology only (" + d.type + "). Radio and firewall forwarding are unverified.");
     }
     if (dev instanceof Switch) {
       // A mapped GigabitEthernet0/x uplink is not necessarily an SFP. Only
@@ -477,6 +525,7 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
     report.devices++;
   }
 
+  importPvst(net, ptDevices, report);
   for (const l of ptLinks) {
     const a = byRef.get(l.from);
     const b = byRef.get(l.to);
@@ -508,6 +557,14 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
   const renamed = [...byRef.values()].filter((v, i, all) => all.findIndex((x) => x.dev === v.dev) === i).filter((v) => [...v.map].some(([k, val]) => k !== val));
   if (renamed.length) report.notes.push(`Interfaces were renamed to match OpenPacketLab models on: ${renamed.map((r) => r.dev.hostname).join(", ")}.`);
 
+  const cabled = new Set(ptLinks.flatMap(l => [l.from, l.to].map(ref => byRef.get(ref)?.dev.id ?? "")));
+  report.wireless = associateWireless(net, ptDevices, cabled);
+  for (const dev of net.devices.values()) {
+    if (dev instanceof ImportBoundary && dev.radioMode === "boundary") {
+      report.notes.push(dev.id + ": wired topology only (" + dev.model + "). Radio and firewall forwarding are unverified.");
+    }
+  }
+  if (report.wireless.length) report.notes.push("Wireless links are conditional on the recorded settings. Test RF reachability in the source lab.");
   recoverClients(net, candidates, report, options.tryAmbiguousDhcp);
   const project = serializeProject(net, { name, description: `Imported from Packet Tracer ${report.sourceVersion}`.trim() });
   return { project, report };

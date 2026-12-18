@@ -281,6 +281,7 @@ export class Host extends Device {
     return {
       hostname: this.hostname,
       mac: this.nic.mac,
+      ...(this.nic.media === "wireless" ? { wireless: true } : {}),
       ip: { ...this.ipConfig },
       services: this.services ? JSON.parse(JSON.stringify({ ...this.services, syslog: { ...this.services.syslog, entries: [] } })) : undefined,
       portUp: this.nic.adminUp,
@@ -291,6 +292,7 @@ export class Host extends Device {
   override load(cfg: DeviceConfig) {
     if (typeof cfg.hostname === "string") this.hostname = cfg.hostname;
     if (typeof cfg.mac === "string") this.nic.mac = cfg.mac;
+    this.nic.media = cfg.wireless === true ? "wireless" : "copper";
     if (cfg.ip) this.ipConfig = { ...this.ipConfig, ...(cfg.ip as HostIpConfig) };
     if (cfg.services) {
       const base = defaultServices();

@@ -100,7 +100,7 @@ function page(x) {
   h +=
     "<h2>01　导入范围</h2>" +
     table(
-      ["对象", "连线", "链路开启", "仅保留接线的设备", "不参与转发的基础设施", "导入器报错"],
+      ["对象", "物理连线", "链路开启", "部分建模的设备", "不参与转发的基础设施", "未支持的命令"],
       [
         [
           i.devices + " / " + s.devices,
@@ -113,16 +113,16 @@ function page(x) {
       ],
     );
   h +=
-    "<p>保留无线设备、防火墙的有线接点，未验证无线关联或防火墙转发。使用型号自动交叉默认值的交换机共 " +
+    "<p>无线按存档参数模拟，不预测射频覆盖。防火墙仅核对受支持的 DHCP 中继。使用型号自动交叉默认值的交换机共 " +
     i.modelMdix +
     " 台。导入器报错数按指令统计，包含模拟器尚未支持的功能。</p>";
   if (i.boundary.length || i.missing.length)
     h +=
-      "<details><summary>查看仅保留接线或未进入仿真的设备</summary>" +
+      "<details><summary>查看部分建模或未进入仿真的设备</summary>" +
       table(
         ["设备", "范围"],
         [
-          ...i.boundary.map((b) => [b.device, b.kind === "ap" ? "无线设备的有线接点" : "防火墙的有线接点"]),
+          ...i.boundary.map((b) => [b.device, b.kind === "ap" ? "无线设备，按关联条件建模" : "防火墙，按中继条件建模"]),
           ...i.missing.map((k) => [k, "未进入仿真"]),
         ],
       ) +
@@ -190,7 +190,20 @@ function page(x) {
       d.verified +
       " 条与服务端相符的租约，共检查 " +
       d.clients +
-      " 个启用取址的终端，其中 " + d.incomplete + " 个条件不足。以下最多列出 16 条。</p>";
+      " 个启用取址的终端，其中 " + d.incomplete + " 个条件不足。</p>";
+    if (x.clock.times.every((t) => Number.isInteger(t.clientLeases))) {
+      h += "<p>各次采样的客户端租约数（与最终服务端核验分开统计）</p>" +
+        table(x.clock.times.map((t) => t.ms / 1000 + " 秒"), [x.clock.times.map((t) => t.clientLeases)]);
+    }
+    if (i.wireless?.length) {
+      const labels = {bridged: "模拟桥接", local: "本地地址池", "powered-off": "未通电或端口关闭",
+        "no-match": "未匹配接入点", incompatible: "接入安全配置不一致", ambiguous: "接入点不唯一", unsupported: "条件未覆盖"};
+      h += table(["终端", "接入设备", "无线条件", "存档有匹配租约"],
+        i.wireless.map(w => [w.device, w.ap, labels[w.state], w.savedLease ? "有" : "未核实"]));
+    }
+    if (i.asaDhcp?.length) h += table(["防火墙", "中继范围", "转发报文数", "拒绝报文数"],
+      i.asaDhcp.map(a => [a.device, a.status === "modeled" ? "DHCP 双区中继" : "未覆盖",
+        a.status === "modeled" ? a.forwarded : "—", a.status === "modeled" ? a.denied : "—"]));
     if (d.inferred) h += "<p>根据配置推断并尝试恢复的 " + d.inferred + " 个终端中，" +
       d.inferredVerified + " 个同时满足租约两端相符、网关和 DNS 与原记录一致，且未观察到地址冲突。</p>";
     if (d.boundaryLimited) h += "<aside>有 " + d.boundaryLimited +

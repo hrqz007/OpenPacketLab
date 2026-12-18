@@ -56,14 +56,16 @@ export function observeDhcpRelays(net: Network) {
 // evidence of a simulation limit, never evidence of an actual ACL or ASA drop.
 function components(net: Network, includeBoundaries: boolean) {
   const groups = new Map<string, string>();
+  const stop = (d: { id: string }) =>
+    !includeBoundaries && d instanceof ImportBoundary && d.radioMode !== "bridged";
   for (const d of net.devices.values()) {
-    if (groups.has(d.id) || (!includeBoundaries && d instanceof ImportBoundary)) continue;
+    if (groups.has(d.id) || stop(d)) continue;
     const pending = [d];
     groups.set(d.id, d.id);
     for (const current of pending) for (const p of current.ports) {
       if (!p.link || p.link.cable === "console") continue;
       const other = p.link.other(p).device;
-      if (groups.has(other.id) || (!includeBoundaries && other instanceof ImportBoundary)) continue;
+      if (groups.has(other.id) || stop(other)) continue;
       groups.set(other.id, d.id);
       pending.push(other);
     }
@@ -74,8 +76,8 @@ function components(net: Network, includeBoundaries: boolean) {
 function dhcpChecks(net: Network, hosts: Host[], budget: Budget, inferred: InferredClients, relays: ReturnType<typeof observeDhcpRelays>) {
   const clients = hosts.filter((h) => h.ipConfig.mode === "dhcp");
   const servers = [...net.devices.values()].filter(
-    (d): d is Host | Router | Switch =>
-      (d instanceof Host || d instanceof Router || d instanceof Switch) &&
+    (d): d is Host | Router | Switch | ImportBoundary =>
+      (d instanceof Host || d instanceof Router || d instanceof Switch || d instanceof ImportBoundary) &&
       d.powered &&
       !!d.dhcpServer?.enabled &&
       d.dhcpServer.bindings.size + d.dhcpServer.pools.length > 0,
@@ -152,7 +154,9 @@ function dhcpChecks(net: Network, hosts: Host[], budget: Budget, inferred: Infer
     incomplete: rows.filter((r) => r.status === "incomplete").length,
     boundaryLimited: rows.filter((r) => r.boundaryLimited).length,
     retried: retry.length,
-    probes: rows.sort((a, b) => b.dora.length - a.dora.length).slice(0, 16),
+    // The importer caps the whole lab at 512 devices. Keep every client so
+    // review never hides a failed binding behind the first 16 successes.
+    probes: rows.sort((a, b) => b.dora.length - a.dora.length),
   };
 }
 

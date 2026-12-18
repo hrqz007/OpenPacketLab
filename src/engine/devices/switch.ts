@@ -75,7 +75,12 @@ export interface SwitchConfig extends DeviceConfig {
   ports: Record<string, SwitchPortConfig>;
   svis: Record<number, SviConfig>;
   defaultGateway?: string;
-  stp: { enabled: boolean; priority: number; mode: "pvst" | "rapid-pvst" };
+  stp: {
+    enabled: boolean; priority: number; mode: "pvst" | "rapid-pvst";
+    /** Imported bridge identity and explicitly modeled per-VLAN elections. */
+    bridgeMac?: MAC;
+    vlanPriorities?: Record<number, number>;
+  };
   ipRouting: boolean;
   routes: StaticRoute[];
   routing: RoutingConfig;
@@ -111,6 +116,7 @@ interface MacEntry {
 }
 
 interface StpPortInfo {
+  state?: Port["stpState"];
   role: "root" | "designated" | "alternate" | "disabled";
   best?: Bpdu & { age: number };
   timer?: { cancel(): void };
@@ -139,6 +145,7 @@ export class Switch extends IosDevice {
   cfg: SwitchConfig;
   macTable = new Map<string, MacEntry>(); // key `${vlan}|${mac}`
   stp = new Map<Port, StpPortInfo>();
+  private vlanTrees = new Map<number, Map<Port, StpPortInfo>>();
   sviMacs = new Map<number, MAC>();
   stack: IpStack;
   routing: RoutingProcesses;
@@ -249,8 +256,10 @@ export class Switch extends IosDevice {
   }
 
   private retirePort(p: Port) {
-    this.stp.get(p)?.timer?.cancel();
-    this.stp.delete(p);
+    for (const tree of [this.stp, ...this.vlanTrees.values()]) {
+      tree.get(p)?.timer?.cancel();
+      tree.delete(p);
+    }
     this.routedIfs.delete(p.name);
     for (const [key, entry] of this.macTable) if (entry.port === p && entry.type === "dynamic") this.macTable.delete(key);
   }
@@ -404,7 +413,7 @@ export class Switch extends IosDevice {
   sviUp(vlan: number): boolean {
     const s = this.cfg.svis[vlan];
     if (!s || s.shutdown || !(vlan in this.cfg.vlans)) return false;
-    return this.forwardingPorts().some((p) => p.media !== "console" && p.isUp && p.stpState === "forwarding" && this.portVlans(p).includes(vlan));
+    return this.forwardingPorts().some((p) => p.media !== "console" && p.isUp && this.stpStateFor(p, vlan) === "forwarding" && this.portVlans(p).includes(vlan));
   }
 
   l3Interfaces(): L3If[] {
@@ -489,7 +498,7 @@ export class Switch extends IosDevice {
       port = po;
     }
     if (frame.dst === STP_MAC) {
-      if (frame.payload.kind === "bpdu") this.handleBpdu(port, frame.payload);
+      if (frame.payload.kind === "bpdu") this.handleBpdu(port, frame.payload, frame.vlan);
       return;
     }
     if (frame.dst === LLDP_MAC) {
@@ -500,10 +509,6 @@ export class Switch extends IosDevice {
     if (mode === "routed") {
       const i = this.routedIfs.get(port.name);
       if (i) this.stack.receive(i, frame);
-      return;
-    }
-    if (port.stpState === "blocking" || port.stpState === "listening" || port.stpState === "disabled") {
-      this.drop(frame, `Port ${port.short} is in spanning-tree ${port.stpState} state`);
       return;
     }
     const c = this.portCfg(port);
@@ -525,6 +530,11 @@ export class Switch extends IosDevice {
       this.drop(frame, `VLAN ${vlan} does not exist`);
       return;
     }
+    const state = this.stpStateFor(port, vlan);
+    if (state !== "forwarding" && state !== "learning") {
+      this.drop(frame, `Port ${port.short} is in spanning-tree ${state} state`);
+      return;
+    }
     if (!this.checkSecurity(port, frame.src)) {
       this.drop(frame, `Port security violation on ${port.short}`);
       return;
@@ -535,7 +545,7 @@ export class Switch extends IosDevice {
       const prev = this.macTable.get(key);
       if (!prev || prev.type === "dynamic") this.macTable.set(key, { port, time: this.net?.time ?? 0, type: "dynamic" });
     }
-    if (port.stpState === "learning") return;
+    if (state === "learning") return;
     const inner: EthernetFrame = frame.vlan !== undefined ? { ...frame, vlan: undefined } : frame;
     // To the switch itself?
     const svi = this.sviIfs.get(vlan);
@@ -569,7 +579,7 @@ export class Switch extends IosDevice {
   }
 
   private egress(p: Port, vlan: number, frame: EthernetFrame) {
-    if (p.stpState !== "forwarding") return;
+    if (this.stpStateFor(p, vlan) !== "forwarding") return;
     const mode = this.opMode(p);
     if (mode === "routed") return;
     const c = this.portCfg(p);
@@ -606,8 +616,10 @@ export class Switch extends IosDevice {
 
   // --- spanning tree ----------------------------------------------------------
 
-  bridgeId(): string {
-    return `${this.cfg.stp.priority + 1}.${macDotted(this.ports[0].mac)}`;
+  bridgeId(vlan = 0): string {
+    const cfg = this.cfg.stp;
+    const priority = cfg.vlanPriorities?.[vlan] ?? cfg.priority;
+    return `${priority + (vlan || 1)}.${macDotted(cfg.bridgeMac ?? this.ports[0].mac)}`;
   }
 
   private bidKey(id: string): string {
@@ -621,8 +633,30 @@ export class Switch extends IosDevice {
     return p.speed >= 1000 ? 4 : p.speed >= 100 ? 19 : 100;
   }
 
-  private stpPorts(): Port[] {
-    return this.forwardingPorts().filter((p) => p.media !== "console" && this.opMode(p) !== "routed");
+  // VLAN 0 is the legacy tree. Only imported switches with explicit PVST
+  // instances need additional state on inter-switch segments. Hosts and APs
+  // cannot send BPDUs and keep the physical port's ordinary transition timer.
+  private interSwitch(p: Port) {
+    const peer = p.peer?.device;
+    return peer instanceof Switch || peer?.kind === "hub";
+  }
+
+  private instances() {
+    return [0, ...Object.keys(this.cfg.stp.vlanPriorities ?? {}).map(Number).filter(v => v > 0 && v <= 4094 && v in this.cfg.vlans).slice(0, 64)];
+  }
+
+  stpStateFor(p: Port, vlan: number) {
+    if (this.cfg.stp.vlanPriorities?.[vlan] === undefined || !this.interSwitch(p)) return p.stpState;
+    return this.vlanTrees.get(vlan)?.get(p)?.state ?? "disabled";
+  }
+
+  private carries(p: Port, vlan: number) {
+    return this.opMode(p) === "trunk" ? this.vlanAllowed(p, vlan) : this.portCfg(p).accessVlan === vlan;
+  }
+
+  private stpPorts(vlan = 0): Port[] {
+    return this.forwardingPorts().filter((p) => p.media !== "console" && this.opMode(p) !== "routed"
+      && (!vlan || (this.interSwitch(p) && this.carries(p, vlan))));
   }
 
   /** Compares BPDU vectors; negative if a is better. */
@@ -637,44 +671,50 @@ export class Switch extends IosDevice {
     return a.portId - b.portId;
   }
 
-  rootInfo(): { rootId: string; rootCost: number; rootPort?: Port } {
+  rootInfo(vlan = 0): { rootId: string; rootCost: number; rootPort?: Port } {
     const now = this.net?.time ?? 0;
-    let best: { rootId: string; rootCost: number; bridgeId: string; portId: number } = { rootId: this.bridgeId(), rootCost: 0, bridgeId: this.bridgeId(), portId: 0 };
+    const tree = vlan ? this.vlanTrees.get(vlan) : this.stp;
+    const self = this.bridgeId(vlan);
+    let best: { rootId: string; rootCost: number; bridgeId: string; portId: number } = { rootId: self, rootCost: 0, bridgeId: self, portId: 0 };
     let rootPort: Port | undefined;
-    for (const p of this.stpPorts()) {
-      const info = this.stp.get(p);
+    for (const p of this.stpPorts(vlan)) {
+      const info = tree?.get(p);
       const b = info?.best;
-      if (!b || !p.isUp || now - b.age > this.maxAge) continue;
+      if (!info || !b || !p.isUp || now - b.age > this.maxAge) continue;
       const vec = { rootId: b.rootId, rootCost: b.rootCost + this.portCost(p), bridgeId: b.bridgeId, portId: b.portId };
-      if (this.cmpVec(vec, best) < 0 && this.bidKey(b.rootId) < this.bidKey(this.bridgeId())) {
+      if (this.cmpVec(vec, best) < 0 && this.bidKey(b.rootId) < this.bidKey(self)) {
         best = vec;
         rootPort = p;
-      } else if (rootPort && this.cmpVec(vec, best) === 0 && this.stp.get(p)!.id < this.stp.get(rootPort)!.id) {
+      } else if (rootPort && this.cmpVec(vec, best) === 0 && info.id < tree!.get(rootPort)!.id) {
         rootPort = p;
       }
     }
     return { rootId: best.rootId, rootCost: rootPort ? best.rootCost : 0, rootPort };
   }
 
-  private recomputeStp() {
+  private recomputeStp(vlan?: number) {
+    if (vlan === undefined) {
+      for (const v of this.instances()) this.recomputeStp(v);
+      return;
+    }
     if (!this.cfg.stp.enabled) {
-      for (const p of this.stpPorts()) {
-        this.setStpState(p, p.isUp ? "forwarding" : "disabled");
-        const info = this.stpInfo(p);
+      for (const p of this.stpPorts(vlan)) {
+        this.setStpState(p, p.isUp ? "forwarding" : "disabled", vlan);
+        const info = this.stpInfo(p, vlan);
         info.role = p.isUp ? "designated" : "disabled";
       }
       return;
     }
     const now = this.net?.time ?? 0;
-    const { rootId, rootCost, rootPort } = this.rootInfo();
-    const myBid = this.bridgeId();
-    for (const p of this.stpPorts()) {
-      const info = this.stpInfo(p);
+    const { rootId, rootCost, rootPort } = this.rootInfo(vlan);
+    const myBid = this.bridgeId(vlan);
+    for (const p of this.stpPorts(vlan)) {
+      const info = this.stpInfo(p, vlan);
       if (!p.isUp) {
         info.role = "disabled";
         info.timer?.cancel();
         info.best = undefined;
-        this.setStpState(p, "disabled");
+        this.setStpState(p, "disabled", vlan);
         continue;
       }
       let role: StpPortInfo["role"];
@@ -687,68 +727,79 @@ export class Switch extends IosDevice {
       const prevRole = info.role;
       info.role = role;
       if (role === "alternate") {
-        this.setStpState(p, "blocking");
-      } else if (prevRole !== role || p.stpState === "disabled" || p.stpState === "blocking") {
-        if (p.stpState !== "forwarding" || prevRole === "alternate" || prevRole === "disabled") this.beginTransition(p);
+        this.setStpState(p, "blocking", vlan);
+      } else if (prevRole !== role || this.stpStateFor(p, vlan) === "disabled" || this.stpStateFor(p, vlan) === "blocking") {
+        if (this.stpStateFor(p, vlan) !== "forwarding" || prevRole === "alternate" || prevRole === "disabled") this.beginTransition(p, vlan);
       }
     }
   }
 
-  private stpInfo(p: Port): StpPortInfo {
-    let i = this.stp.get(p);
+  private stpInfo(p: Port, vlan: number): StpPortInfo {
+    if (vlan && !this.vlanTrees.has(vlan)) this.vlanTrees.set(vlan, new Map());
+    const tree = vlan ? this.vlanTrees.get(vlan)! : this.stp;
+    let i = tree.get(p);
     if (!i) {
       i = { role: "disabled", id: 128 * 256 + this.portNumber(p) };
-      this.stp.set(p, i);
+      tree.set(p, i);
     }
     return i;
   }
 
-  private beginTransition(p: Port) {
-    const info = this.stpInfo(p);
+  private beginTransition(p: Port, vlan: number) {
+    const info = this.stpInfo(p, vlan);
     info.timer?.cancel();
     const c = this.portCfg(p);
     if (c.portfast && this.opMode(p) === "access") {
-      this.setStpState(p, "forwarding");
+      this.setStpState(p, "forwarding", vlan);
       return;
     }
     const fast = this.cfg.stp.mode === "rapid-pvst";
     const fd = fast ? Math.min(this.forwardDelay, 1500) : this.forwardDelay;
-    this.setStpState(p, "listening");
+    this.setStpState(p, "listening", vlan);
     info.timer = this.schedule(fd, () => {
       if (info.role === "alternate" || !p.isUp) return;
-      this.setStpState(p, "learning");
+      this.setStpState(p, "learning", vlan);
       info.timer = this.schedule(fd, () => {
         if (info.role === "alternate" || !p.isUp) return;
-        this.setStpState(p, "forwarding");
+        this.setStpState(p, "forwarding", vlan);
       });
     });
   }
 
-  private setStpState(p: Port, s: Port["stpState"]) {
-    if (p.stpState === s) return;
-    const wasForwarding = p.stpState === "forwarding";
-    p.stpState = s;
-    if (p instanceof ChannelPort) this.mirrorMembers(p);
+  private setStpState(p: Port, s: Port["stpState"], vlan: number) {
+    const old = this.stpStateFor(p, vlan);
+    if (old === s) return;
+    const wasForwarding = old === "forwarding";
+    if (vlan) this.stpInfo(p, vlan).state = s;
+    else {
+      p.stpState = s;
+      if (p instanceof ChannelPort) this.mirrorMembers(p);
+    }
     if (wasForwarding && s !== "forwarding") {
-      for (const [k, e] of this.macTable) if (e.port === p && e.type === "dynamic") this.macTable.delete(k);
+      for (const [k, e] of this.macTable) if (e.port === p && e.type === "dynamic" && (!vlan || k.startsWith(vlan + "|"))) this.macTable.delete(k);
     }
     if (p.link) this.net?.emit({ type: "link", link: p.link });
   }
 
-  private sendBpdus() {
+  private sendBpdus(vlan?: number) {
     if (!this.cfg.stp.enabled) return;
-    const { rootId, rootCost } = this.rootInfo();
-    for (const p of this.stpPorts()) {
+    if (vlan === undefined) {
+      for (const v of this.instances()) this.sendBpdus(v);
+      return;
+    }
+    const { rootId, rootCost } = this.rootInfo(vlan);
+    for (const p of this.stpPorts(vlan)) {
       if (!p.isUp) continue;
-      const info = this.stpInfo(p);
+      const info = this.stpInfo(p, vlan);
       if (info.role !== "designated") continue;
-      const bpdu: Bpdu = { kind: "bpdu", rootId, rootCost, bridgeId: this.bridgeId(), portId: info.id };
-      this.send(p, { uid: nextUid(), src: p.mac, dst: STP_MAC, type: "stp", payload: bpdu });
+      const bpdu: Bpdu = { kind: "bpdu", rootId, rootCost, bridgeId: this.bridgeId(vlan), portId: info.id };
+      this.send(p, { uid: nextUid(), src: p.mac, dst: STP_MAC, type: "stp", payload: bpdu, vlan: vlan || undefined });
     }
   }
 
-  private handleBpdu(p: Port, b: Bpdu) {
+  private handleBpdu(p: Port, b: Bpdu, vlan = 0) {
     if (!this.cfg.stp.enabled || this.opMode(p) === "routed") return;
+    if (vlan && (this.cfg.stp.vlanPriorities?.[vlan] === undefined || !this.carries(p, vlan))) return;
     const c = this.portCfg(p);
     if (c.bpduguard && c.portfast) {
       c.errDisabled = "bpduguard";
@@ -757,14 +808,14 @@ export class Switch extends IosDevice {
       if (p.link) this.net?.linkChanged(p.link);
       return;
     }
-    const info = this.stpInfo(p);
-    const prevRoot = this.rootInfo().rootId;
+    const info = this.stpInfo(p, vlan);
+    const prevRoot = this.rootInfo(vlan).rootId;
     info.best = { ...b, age: this.net?.time ?? 0 };
-    this.recomputeStp();
-    const nowRoot = this.rootInfo();
+    this.recomputeStp(vlan);
+    const nowRoot = this.rootInfo(vlan);
     if (nowRoot.rootId !== prevRoot || nowRoot.rootPort === p) {
       // Relay superior information promptly instead of waiting for the hello.
-      if (nowRoot.rootId !== prevRoot) this.sendBpdus();
+      if (nowRoot.rootId !== prevRoot) this.sendBpdus(vlan);
     }
   }
 
@@ -775,7 +826,7 @@ export class Switch extends IosDevice {
     this.refreshChannels();
     this.scheduleChannels();
     for (const p of this.stpPorts()) {
-      const info = this.stpInfo(p);
+      const info = this.stpInfo(p, 0);
       info.role = "disabled";
       p.stpState = "disabled";
     }
@@ -793,6 +844,8 @@ export class Switch extends IosDevice {
     this.macTable.clear();
     this.channelTimer?.cancel();
     this.channelTimer = undefined;
+    for (const tree of this.vlanTrees.values()) for (const info of tree.values()) info.timer?.cancel();
+    this.vlanTrees.clear();
     for (const po of this.channels.values()) po.reset();
     for (const i of this.stp.values()) {
       i.timer?.cancel();
@@ -811,10 +864,14 @@ export class Switch extends IosDevice {
     if (group) this.refreshChannels();
     if (!port.isUp) {
       for (const [k, e] of this.macTable) if (e.port === port && e.type === "dynamic") this.macTable.delete(k);
-      const info = this.stp.get(port);
-      if (info) {
-        info.best = undefined;
-        info.timer?.cancel();
+      for (const tree of [this.stp, ...this.vlanTrees.values()]) {
+        const info = tree.get(port);
+        if (info) {
+          info.best = undefined;
+          info.timer?.cancel();
+          info.role = "disabled";
+          info.state = "disabled";
+        }
       }
     }
     if (this.net) {

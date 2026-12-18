@@ -8,6 +8,7 @@ import { Host } from "../../src/engine/devices/host";
 import { Switch } from "../../src/engine/devices/switch";
 import { Router } from "../../src/engine/devices/router";
 import { ImportBoundary } from "../../src/engine/devices/boundary";
+import { installAsaDhcp } from "../../src/interop/asaDhcp";
 import type { Route } from "../../src/engine/ipstack";
 import { observeDhcpRelays, runServices } from "./probes";
 import { ospfObservations } from "./ospf";
@@ -44,8 +45,11 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
   if (!devices || devices > 512 || links > 512) throw Error("size");
   const { project, report } = convertPacketTracerXml(xml, "Teaching copy", { tryAmbiguousDhcp: assume });
   const { net } = loadProject(project);
+  // Attach the restricted relay data path before the first DHCP event.
+  const asaDhcp = installAsaDhcp(net, scene);
   const relays = observeDhcpRelays(net);
   const all = [...net.devices.values()];
+  const clients = all.filter((d): d is Host => d instanceof Host && d.ipConfig.mode === "dhcp");
   const l3 = all.filter((d): d is Router | Switch => d instanceof Router || (d instanceof Switch && d.layer3));
   // Optional sensitivity experiment: discard (instead of buffering) packets while
   // a multilayer switch resolves a next hop. Never change the ordinary saved run.
@@ -69,6 +73,9 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
       ms: Math.floor(net.time),
       unchanged: signature === previous,
       routes: snap.reduce((n, v) => n + v.routes.length, 0),
+      // Sampling a client is cheap and non-invasive. Only the later service
+      // check also verifies the binding held by the corresponding server.
+      clientLeases: clients.filter((d) => d.dhcp.state === "bound" && d.dhcp.lease && d.dhcp.lease.ip === d.active.ip).length,
     });
     previous = signature;
     if (events >= limit) break;
@@ -109,11 +116,12 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
   if (truncated) relays.stop();
   const services = truncated ? null : runServices(net, inferred, relays);
   const bindings = all.flatMap((d) =>
-    (d instanceof Switch || d instanceof Host || d instanceof Router) && d.dhcpServer?.enabled
+    (d instanceof Switch || d instanceof Host || d instanceof Router || d instanceof ImportBoundary) && d.dhcpServer?.enabled
       ? [...d.dhcpServer.bindings.values()].filter((b) => b.expires > net.time).map((b) => ({ server: d.id, ip: b.ip }))
       : [],
   );
   const boundary = all.filter((d) => d instanceof ImportBoundary).map((d) => ({ device: d.id, kind: d.kind }));
+  const physicalLinks = [...net.links.values()].filter((l) => l.cable !== "wireless");
   const missing = Array.from({ length: devices }, (_, i) => "pt" + i).filter((k) => !net.devices.has(k));
   const clientFlags = report.dhcpCandidates.map((d) => d.device);
   const topics = {
@@ -135,8 +143,10 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
     },
     imported: {
       devices: net.devices.size,
-      links: net.links.size,
-      active: [...net.links.values()].filter((l) => l.isUp).length,
+      links: physicalLinks.length,
+      active: physicalLinks.filter((l) => l.isUp).length,
+      wireless: report.wireless,
+      asaDhcp,
       missing,
       infrastructureOnly: report.notes.filter(n => n.includes(": infrastructure only,")).length,
       boundary,
