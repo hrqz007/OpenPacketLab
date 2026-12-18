@@ -6,6 +6,7 @@ import { CliSession } from "../src/engine/cli/session";
 import { loadProject, serializeProject } from "../src/engine/project";
 import type { Switch } from "../src/engine/devices/switch";
 import type { ChannelMode } from "../src/engine/devices/channel";
+import { convertPacketTracerXml } from "../src/interop/packettracer";
 
 function cli(sw: Switch, ...lines: string[]) {
   const session = new CliSession(sw);
@@ -194,6 +195,91 @@ describe("EtherChannel teaching model", () => {
     expect(b.port("Po2")?.isUp).toBe(false);
     expect(cli(a, "sh run")).not.toContain("mode active");
     expect(cli(a, "sh et su")).toContain("channel mode unknown");
+  });
+
+  it("keeps member status distinct from an inter-switch VLAN mismatch", () => {
+    const { lab, a, b, second } = bundle("active", "passive");
+    cli(a, "conf t", "int po1", "switchport mode trunk", "switchport trunk native vlan 20", "switchport trunk allowed vlan 10,20");
+    cli(b, "conf t", "int po2", "switchport mode trunk", "switchport trunk allowed vlan 10");
+    lab.run(5000);
+    expect(a.channels.get(1)!.active).toHaveLength(2);
+    expect(b.channels.get(2)!.diagnostics()).toEqual(["native-vlan-mismatch", "trunk-allowed-mismatch"]);
+    cli(b, "conf t", "int po2", "switchport trunk native vlan 20", "switchport trunk allowed vlan 20,10");
+    lab.run(5000);
+    expect(a.channels.get(1)!.diagnostics()).toEqual([]);
+    lab.net.disconnect(second.id);
+    expect(b.channels.get(2)!.diagnostics()).toEqual(["degraded"]);
+    expect(b.channels.get(2)!.states[1]).toMatchObject({ state: "D", reason: "not connected" });
+    cli(b, "conf t", "int po3");
+    expect(b.channels.get(3)!.diagnostics()).toEqual(["no-members"]);
+    expect(b.channels.get(3)!.protocol).toBe("unknown");
+  });
+
+  it("uses the lower LACP system and port priority at both ends for a cross-wired ninth member", () => {
+    const lab = new Lab(), a = lab.sw("A"), b = lab.sw("B");
+    fastStp(a, b);
+    cli(a, "conf t", "lacp system-priority 100", "int range fa0/1-9", "channel-group 1 mode active",
+      "int fa0/9", "lacp port-priority 1");
+    cli(b, "conf t", "lacp system-priority 200", "int range fa0/1-9", "channel-group 2 mode passive");
+    const wires = Array.from({ length: 9 }, (_, i) => lab.link(a, "Fa0/" + (i+1), b, "Fa0/" + (9-i)));
+    lab.run(6000);
+    expect(a.channels.get(1)!.active).toHaveLength(8);
+    expect(b.channels.get(2)!.active).toHaveLength(8);
+    expect(cli(a, "sh et su")).toContain("Fa0/8(H) Fa0/9(P)");
+    expect(cli(b, "sh et su")).toContain("Fa0/1(P) Fa0/2(H)");
+    expect(a.channels.get(1)!.diagnostics()).toEqual([]);
+    expect(cli(a, "sh run")).toContain("lacp system-priority 100");
+    expect(cli(a, "sh run")).toContain("lacp port-priority 1");
+    lab.net.disconnect(wires[0].id);
+    lab.run(3000);
+    expect(a.channels.get(1)!.active).toHaveLength(8);
+    expect(cli(a, "sh et su")).toContain("Fa0/8(P)");
+    expect(cli(b, "sh et su")).toContain("Fa0/2(P)");
+  });
+
+  it("keeps explicit PT copper Gigabit uplinks across import without guessing from the cable", () => {
+    const project = (type: string, cable: string) => {
+      const device = '<DEVICE><ENGINE><TYPE model="3560-24PS">MultiLayerSwitch</TYPE>' +
+        '<PORT><TYPE>' + type + '</TYPE></PORT><RUNNINGCONFIG>' +
+        '<LINE>interface GigabitEthernet0/1</LINE><LINE>channel-group 1 mode on</LINE>' +
+        '</RUNNINGCONFIG></ENGINE></DEVICE>';
+      const link = '<LINK><CABLE><TYPE>' + cable + '</TYPE><FROM>0</FROM><TO>1</TO>' +
+        '<PORT>GigabitEthernet0/1</PORT><PORT>GigabitEthernet0/1</PORT></CABLE></LINK>';
+      const result = convertPacketTracerXml('<PACKETTRACER5><NETWORK><DEVICES>' + device + device +
+        '</DEVICES><LINKS>' + link + '</LINKS></NETWORK></PACKETTRACER5>');
+      const {net} = loadProject(result.project);
+      net.advance(5000);
+      expect(result.report.physicalPorts?.pt0["GigabitEthernet1/1/1"]).toBe("GigabitEthernet0/1");
+      return net.devices.get("pt0") as Switch;
+    };
+    const copper = project("eCopperGigabitEthernet", "eCrossOver");
+    expect(copper.port("Gi1/1/1")!.media).toBe("copper");
+    expect(copper.channels.get(1)!.states[0].state).toBe("P");
+    expect(project("eFiberGigabitEthernet", "eFiber").port("Po1")!.isUp).toBe(true);
+    expect(project("eCopperGigabitEthernet", "eFiber").port("Po1")!.isUp).toBe(false);
+    expect(project("eFiberGigabitEthernet", "eCrossOver").channels.get(1)!.states[0].reason).toContain("incompatible media");
+    expect(project("unknown", "eCrossOver").port("Po1")!.isUp).toBe(false);
+  });
+
+  it.each([
+    ["0200.0000.0041", true],
+    ["0200.0000.0042", false],
+  ] as const)("uses the wired MAC %s when testing sticky port security", (address, accepted) => {
+    const config = ["interface FastEthernet0/1", "switchport mode access", "switchport port-security",
+      "switchport port-security mac-address sticky", "switchport port-security mac-address sticky 0200.0000.0041"];
+    const xml = '<PACKETTRACER5><NETWORK><DEVICES><DEVICE><ENGINE><TYPE>Switch</TYPE><RUNNINGCONFIG>' +
+      config.map(c => '<LINE>' + c + '</LINE>').join("") +
+      '</RUNNINGCONFIG></ENGINE></DEVICE><DEVICE><ENGINE><TYPE>Pc</TYPE>' +
+      '<PORT><TYPE>eBluetooth</TYPE><MACADDRESS>0200.0000.0041</MACADDRESS></PORT>' +
+      '<PORT><TYPE>eCopperFastEthernet</TYPE><MACADDRESS>' + address + '</MACADDRESS>' +
+      '<IP>192.0.2.42</IP><SUBNET>255.255.255.0</SUBNET></PORT></ENGINE></DEVICE>' +
+      '</DEVICES><LINKS><LINK><CABLE><TYPE>eStraightThrough</TYPE><FROM>0</FROM><TO>1</TO>' +
+      '<PORT>FastEthernet0/1</PORT><PORT>FastEthernet0</PORT></CABLE></LINK></LINKS></NETWORK></PACKETTRACER5>';
+    const { net } = loadProject(convertPacketTracerXml(xml).project);
+    net.advance(50000);
+    const sw = net.devices.get("pt0") as Switch;
+    expect(sw.port("Fa0/1")!.isUp).toBe(accepted);
+    expect(sw.portCfg("FastEthernet0/1").errDisabled).toBe(accepted ? undefined : "psecure-violation");
   });
 
   it("supports both explicit removal and device/port Auto-MDIX without altering lab defaults", () => {

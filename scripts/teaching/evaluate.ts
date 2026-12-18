@@ -1,6 +1,5 @@
 // Copyright (c) 2026 包头师范学院-人工智能科研虚拟教研室、计算机网络课程教学团队
 // SPDX-License-Identifier: Apache-2.0
-import { createHash } from "node:crypto";
 import { decodePacketTracer } from "../../src/interop/pktcodec";
 import { convertPacketTracerXml } from "../../src/interop/packettracer";
 import { child, kids, parseXml } from "../../src/interop/xml";
@@ -10,7 +9,8 @@ import { Switch } from "../../src/engine/devices/switch";
 import { Router } from "../../src/engine/devices/router";
 import { ImportBoundary } from "../../src/engine/devices/boundary";
 import type { Route } from "../../src/engine/ipstack";
-import { runServices } from "./probes";
+import { observeDhcpRelays, runServices } from "./probes";
+import { ospfObservations } from "./ospf";
 
 const row = (r: Route) => ({
   code: r.code,
@@ -27,9 +27,15 @@ const ordered = (rows: Route[]) =>
     .map(row)
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 /** Private comparison record. Contains lab addresses. Never pass this to a model; use the supervised CLI. */
-export async function simulate(input: Buffer, assume = false, coldArp = false) {
+export async function simulate(input: Buffer, assume: boolean | "restore" = false, coldArp = false) {
   if (!input.length || input.length > 8388608) throw Error("input");
   const xml = await decodePacketTracer(new Uint8Array(input));
+  const { createHash } = await import("node:crypto");
+  return { ...simulateXml(xml, assume, coldArp), sha256: createHash("sha256").update(input).digest("hex") };
+}
+
+/** Only for a dedicated offline worker. The host must validate and de-identify the result before use. */
+export function simulateXml(xml: string, assume: boolean | "restore" = false, coldArp = false) {
   if (xml.length > 40 * 1024 * 1024 || /<!DOCTYPE|<!ENTITY/i.test(xml)) throw Error("format");
   const root = parseXml(xml);
   const scene = child(child(root, "PACKETTRACER5") ?? root.children[0], "NETWORK");
@@ -38,6 +44,7 @@ export async function simulate(input: Buffer, assume = false, coldArp = false) {
   if (!devices || devices > 512 || links > 512) throw Error("size");
   const { project, report } = convertPacketTracerXml(xml, "Teaching copy", { tryAmbiguousDhcp: assume });
   const { net } = loadProject(project);
+  const relays = observeDhcpRelays(net);
   const all = [...net.devices.values()];
   const l3 = all.filter((d): d is Router | Switch => d instanceof Router || (d instanceof Switch && d.layer3));
   // Optional sensitivity experiment: discard (instead of buffering) packets while
@@ -70,8 +77,15 @@ export async function simulate(input: Buffer, assume = false, coldArp = false) {
   const routes = read(),
     stable = !truncated && times.slice(-2).every((s) => s.unchanged);
   const candidates = l3.map((d) => ({ device: d.id, routes: ordered(d.routing.ospfCandidates ?? []) }));
-  const hsrp = l3.flatMap((d) => d.standby.rows().map((x) => ({ device: d.id, ...x })));
-  const standbyIssues = l3.flatMap((d) => d.standby.diagnostics().map((x) => ({ device: d.id, ...x })));
+  const ports = report.physicalPorts ?? {};
+  const ospf = ospfObservations(l3, ports);
+  const hsrp = l3.flatMap((d) => d.standby.rows().map((x) => ({
+    device: d.id, ...x, sourcePort: ports[d.id]?.[x.name],
+    tracking: x.tracking.map(t => ({ ...t, sourcePort: ports[d.id]?.[t.iface] })),
+  })));
+  const standbyIssues = l3.flatMap((d) => d.standby.diagnostics().map((x) => ({
+    device: d.id, ...x, sourcePort: ports[d.id]?.[x.name],
+  })));
   const channels = all.flatMap((d) =>
     d instanceof Switch
       ? d.etherChannels().map((c) => ({
@@ -81,11 +95,19 @@ export async function simulate(input: Buffer, assume = false, coldArp = false) {
           protocol: c.protocol,
           up: c.port.isUp,
           stp: c.port.stpState,
-          members: c.members.map((m) => ({ port: m.port.name, state: m.state })),
+          issues: c.port.diagnostics(),
+          members: c.members.map((m) => ({
+            port: m.port.name, sourcePort: ports[d.id]?.[m.port.name], state: m.state,
+            reason: m.reason, mode: d.portCfg(m.port).channelMode,
+            peer: m.port.peer?.device.id, peerPort: m.port.peer?.name,
+            peerSourcePort: m.port.peer && ports[m.port.peer.device.id]?.[m.port.peer.name],
+          })),
         }))
       : [],
   );
-  const services = truncated ? null : runServices(net);
+  const inferred = new Map(report.dhcpCandidates.flatMap(({ device, evidence }) => evidence ? [[device, evidence] as const] : []));
+  if (truncated) relays.stop();
+  const services = truncated ? null : runServices(net, inferred, relays);
   const bindings = all.flatMap((d) =>
     (d instanceof Switch || d instanceof Host || d instanceof Router) && d.dhcpServer?.enabled
       ? [...d.dhcpServer.bindings.values()].filter((b) => b.expires > net.time).map((b) => ({ server: d.id, ip: b.ip }))
@@ -93,18 +115,17 @@ export async function simulate(input: Buffer, assume = false, coldArp = false) {
   );
   const boundary = all.filter((d) => d instanceof ImportBoundary).map((d) => ({ device: d.id, kind: d.kind }));
   const missing = Array.from({ length: devices }, (_, i) => "pt" + i).filter((k) => !net.devices.has(k));
-  const clientFlags = report.notes
-    .filter((n) => n.includes("conflicts with port flag") || n.includes("assumption: retry"))
-    .map((n) => n.split(":")[0])
-    .filter((id) => /^pt\d+$/.test(id));
-  const topics = { hsrp: /^standby /i, channels: /^channel-group /i, dhcp: /^ip dhcp /i, nat: /^ip nat /i };
+  const clientFlags = report.dhcpCandidates.map((d) => d.device);
+  const topics = {
+    hsrp: /^standby /i, channels: /^(?:channel-group|channel-protocol|lacp|pagp) /i, dhcp: /^ip dhcp /i, nat: /^ip nat /i,
+    ospf: /^(?:(?:ip |router )?ospf |(?:network .* area |maximum-paths |auto-cost |default-information originate))/i,
+  };
   const rejected = Object.fromEntries(
     Object.entries(topics).map(([name, re]) => [name, report.unsupportedCommands.filter((c) => re.test(c.command)).length]),
   );
   return {
     schema: "opl-teaching/1",
-    profile: assume ? "hypothesis" : coldArp ? "cold-arp" : "saved",
-    sha256: createHash("sha256").update(input).digest("hex"),
+    profile: assume === "restore" ? "restore" : assume ? "hypothesis" : coldArp ? "cold-arp" : "saved",
     officialRuntime: false,
     gradeAllowed: false,
     source: {
@@ -120,6 +141,7 @@ export async function simulate(input: Buffer, assume = false, coldArp = false) {
       infrastructureOnly: report.notes.filter(n => n.includes(": infrastructure only,")).length,
       boundary,
       clientFlags,
+      inferredDhcp: [...inferred.keys()],
       rejected,
       unsupported: report.unsupportedCommands.length,
       modelMdix: report.notes.filter((n) => n.includes("Auto-MDIX")).length,
@@ -127,6 +149,7 @@ export async function simulate(input: Buffer, assume = false, coldArp = false) {
     clock: { times, stable, truncated, events, serviceEndMs: Math.floor(net.time) },
     routes,
     candidates,
+    ospf,
     hsrp,
     standbyIssues,
     channels,

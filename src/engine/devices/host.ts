@@ -124,9 +124,15 @@ export class Host extends Device {
     this.stack = new IpStack(this, false, () => [this.iface]);
     this.dhcp = new DhcpClient(this.stack, () => this.iface, () => this.nic.mac);
     this.dhcp.onBound = (l) => {
+      const changed = this.active.ip !== l.ip || this.active.gateway !== (l.router ?? "") || this.active.mask !== l.mask;
       this.active = { ip: l.ip, mask: l.mask, gateway: l.router ?? "", dns: l.dns ?? "" };
-      this.applyActive();
+      if (changed) this.applyActive();
       this.dhcpStatus = "DHCP request successful.";
+    };
+    this.dhcp.onExpired = () => {
+      this.active = { ip: "", mask: "", gateway: "", dns: "" };
+      this.applyActive();
+      this.dhcpStatus = "Lease expired. Requesting IP address...";
     };
     this.dhcp.onFail = () => {
       // Automatic private addressing, as desktop operating systems do.

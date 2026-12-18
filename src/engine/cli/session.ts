@@ -1,11 +1,12 @@
 // Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // IOS-style command line session for routers and switches.
 
-import { isValidIp, isValidMask, macDotted, normalizeMac, wildcardToMask, maskToPrefix, networkOf } from "../addr";
+import { ipToInt, isValidIp, isValidMask, macDotted, normalizeMac, wildcardToMask, maskToPrefix, networkOf } from "../addr";
 import { aclTypeForNumber, ICMP_NAMES, PORT_NAMES, type Acl, type AclEntry, type PortMatch } from "../devices/acl";
 import type { IosDevice } from "../devices/ios";
 import { Router } from "../devices/router";
-import { defaultEigrp, defaultOspf, defaultRip } from "../devices/routing";
+import { setTrack } from "../devices/standby";
+import { defaultEigrp, defaultOspf, defaultRip, type OspfInterfaceSettings } from "../devices/routing";
 import { Switch, type SwitchPortConfig } from "../devices/switch";
 import type { IpStack } from "../ipstack";
 import { match, parseSyntax, tokenize, expandVlans, normalizeIfName, type Args, type CommandDef, type Syntax } from "./parser";
@@ -839,7 +840,7 @@ export class CliSession {
         const g = c.groups[id] ??= {};
         if (a.vip) g.ip = neg ? undefined : a.vip;
         else if (a.prio) g.priority = neg ? undefined : Number(a.prio);
-        else if (a.track) g.track = neg ? undefined : {iface:this.canonicalIf(a.track),decrement:Number(a.decrement ?? 10)};
+        else if (a.track) setTrack(g, this.canonicalIf(a.track), neg ? undefined : Number(a.decrement ?? 10));
         else if (a.hello) {
           if (+a.hold <= +a.hello) return this.write("% Invalid hold time\n");
           g.hello = neg ? undefined : +a.hello;
@@ -922,10 +923,38 @@ export class CliSession {
       const c = this.router!.ifCfg(n);
       c.nat = neg ? undefined : (this.lastLit("inside", "outside") as "inside" | "outside");
     }) }, isR);
+    const routedSettings = (name: string): OspfInterfaceSettings => {
+      if (this.router) return this.router.ifCfg(name);
+      if (this.sw?.layer3) {
+        if (name.startsWith("Vlan")) return this.sw.cfg.svis[Number(name.slice(4))];
+        const port = this.sw.portCfg(name);
+        if (port.routed) return port;
+      }
+      throw new Error("Invalid input detected: a routed interface is required");
+    };
+    d({ modes: IF_MODES, syntax: ["ip ospf <pid:num:1-65535> area <area:num:0-4294967295>", "ip ospf <pid:num:1-65535> area <area:ip>"],
+      no: true, run: (a, neg) => forIfs((name) => {
+        const settings = routedSettings(name);
+        const cfg = (this.router ?? this.sw!).cfg.routing;
+        const pid = Number(a.pid);
+        const area = a.area?.includes(".") ? ipToInt(a.area) : Number(a.area);
+        if (neg) {
+          if (settings.ospf?.pid === pid && settings.ospf?.area === area) delete settings.ospf;
+          return;
+        }
+        if (cfg.ospf && cfg.ospf.pid !== pid) throw new Error("Invalid input detected: one OSPF process is supported");
+        cfg.ospf ??= defaultOspf(pid);
+        settings.ospf = { pid, area };
+      }) });
     d({ modes: IF_MODES, syntax: "ip ospf cost <c:num:1-65535>", no: true, help: { ospf: "OSPF interface commands", cost: "Interface cost" }, run: (a, neg) => forIfs((n) => {
-      if (this.router) this.router.ifCfg(n).ospfCost = neg ? undefined : Number(a.c);
+      routedSettings(n).ospfCost = neg ? undefined : Number(a.c);
     }) });
-    d({ modes: IF_MODES, syntax: ["ip ospf hello-interval <n:num:1-65535>", "ip ospf dead-interval <n:num:1-65535>", "ip ospf priority <n:num:0-255>", "ip ospf authentication <x:line>", "ip ospf message-digest-key <x:line>"], no: true, hidden: true, run: () => {} });
+    d({ modes: IF_MODES, syntax: "ip ospf hello-interval <n:num:1-65535>", no: true, run: (a, neg) => forIfs((n) => {
+      routedSettings(n).ospfHello = neg ? undefined : Number(a.n);
+    }) });
+    d({ modes: IF_MODES, syntax: "ip ospf dead-interval <n:num:1-65535>", no: true, run: (a, neg) => forIfs((n) => {
+      routedSettings(n).ospfDead = neg ? undefined : Number(a.n);
+    }) });
     d({ modes: IF_MODES, syntax: ["ip proxy-arp", "ip redirects", "ip unreachables", "ip route-cache", "ip directed-broadcast", "ip mtu <n:num:68-1500>", "ip tcp adjust-mss <n:num:500-1460>"], no: true, hidden: true, run: () => {} });
     d({ modes: IF_MODES, syntax: "mdix auto", no: true, run: (_a, neg) => forIfs(n => {
       const port = this.dev.port(n);
@@ -962,7 +991,7 @@ export class CliSession {
       this.write(`\nChanges to the system MTU take effect immediately in OpenPacketLab (a real switch needs a reload).\n`);
     } }, isSw);
     d({ modes: IF_MODES, syntax: "bandwidth <kbps:num:1-10000000>", no: true, help: { bandwidth: "Set bandwidth informational parameter" }, run: (a, neg) => forIfs((n) => {
-      if (this.router) this.router.ifCfg(n).bandwidth = neg ? undefined : Number(a.kbps);
+      routedSettings(n).bandwidth = neg ? undefined : Number(a.kbps);
     }) });
     d({ modes: IF_MODES, syntax: ["clock rate <rate:num:300-8000000>", "clockrate <rate:num:300-8000000>"], no: true, help: { clock: "Configure serial interface clock", rate: "Configure serial interface clock speed" }, run: (a, neg) => forIfs((n) => {
       if (!n.startsWith("Serial")) throw new Error("Invalid input detected: clock rate applies to serial interfaces");
@@ -1073,6 +1102,17 @@ export class CliSession {
       }
     }) }, isSw);
 
+    d({ modes: ["config"], syntax: ["lacp system-priority <pr:num:1-65535>", "lacp system-priority"], no: true, run: (a, neg) => {
+      if (!neg && !a.pr) throw new Error("Incomplete command: specify LACP system priority");
+      this.sw!.cfg.lacpPriority = neg ? undefined : Number(a.pr);
+      this.commit();
+    } }, isSw);
+    d({ modes: IF_MODES, syntax: ["lacp port-priority <pr:num:1-65535>", "lacp port-priority"], no: true, run: (a, neg) => portsOnly((c, name) => {
+      if (name.startsWith("Port-channel")) throw new Error("Invalid input detected: select a physical port");
+      if (!neg && !a.pr) throw new Error("Incomplete command: specify LACP port priority");
+      c.lacpPriority = neg ? undefined : Number(a.pr);
+    }) }, isSw);
+
     // ------------------------------------------------------- global routing
     d({ modes: ["config"], syntax: ["ip route <net:ip> <mask:mask> <hop:ip>", "ip route <net:ip> <mask:mask> <hop:ip> <ad:num:1-255>", "ip route <net:ip> <mask:mask> <if:if>", "ip route <net:ip> <mask:mask> <if:if> <ad:num:1-255>", "ip route <net:ip> <mask:mask> <if:if> <hop:ip>"], no: true, help: { route: "Establish static routes" }, run: (a, neg) => {
       const dev = this.dev as Router | Switch;
@@ -1132,6 +1172,12 @@ export class CliSession {
       const proto = this.lastLit("rip", "ospf", "eigrp") as "rip" | "ospf" | "eigrp";
       if (neg) {
         const dev = this.dev as Router | Switch;
+        if (proto === "ospf") {
+          if (dev.cfg.routing.ospf?.pid !== Number(a.id)) return;
+          const all = dev instanceof Router ? Object.values(dev.cfg.interfaces) :
+            [...Object.values(dev.cfg.svis), ...Object.values(dev.cfg.ports)];
+          for (const i of all) if (i.ospf?.pid === Number(a.id)) delete i.ospf;
+        }
         delete dev.cfg.routing[proto];
         this.commit();
         return;
@@ -1139,14 +1185,14 @@ export class CliSession {
       enterRouter(proto, a.id ? Number(a.id) : undefined);
     } }, routerOk);
     const R = () => (this.dev as Router | Switch).cfg.routing;
-    d({ modes: ["router"], syntax: ["network <net:ip>", "network <net:ip> <wc:mask>", "network <net:ip> <wc:mask> area <area:num:0-4294967295>"], no: true, help: { network: "Enable routing on an IP network", area: "Set the OSPF area ID" }, run: (a, neg) => {
+    d({ modes: ["router"], syntax: ["network <net:ip>", "network <net:ip> <wc:mask>", "network <net:ip> <wc:mask> area <area:num:0-4294967295>", "network <net:ip> <wc:mask> area <area:ip>"], no: true, help: { network: "Enable routing on an IP network", area: "Set the OSPF area ID" }, run: (a, neg) => {
       const c = R();
       if (this.ctx.proto === "rip") {
         const n = networkOf(a.net, a.net.startsWith("1") && Number(a.net.split(".")[0]) < 128 ? "255.0.0.0" : Number(a.net.split(".")[0]) < 192 ? "255.255.0.0" : "255.255.255.0");
         c.rip!.networks = neg ? c.rip!.networks.filter((x) => x !== n) : [...new Set([...c.rip!.networks, n])];
       } else if (this.ctx.proto === "ospf") {
         if (!a.wc || a.area === undefined) throw new Error("Incomplete command.");
-        const e = { network: a.net, wildcard: a.wc, area: Number(a.area) };
+        const e = { network: a.net, wildcard: a.wc, area: a.area.includes(".") ? ipToInt(a.area) : Number(a.area) };
         c.ospf!.networks = c.ospf!.networks.filter((x) => !(x.network === e.network && x.wildcard === e.wildcard));
         if (!neg) c.ospf!.networks.push(e);
       } else {
@@ -1170,6 +1216,24 @@ export class CliSession {
     d({ modes: ["router"], syntax: ["passive-interface <if:if>", "passive-interface default"], no: true, help: { "passive-interface": "Suppress routing updates on an interface" }, run: (a, neg) => {
       const c = R()[this.ctx.proto!]!;
       const n = a.if ? this.canonicalIf(a.if) : "";
+      if (this.ctx.proto === "ospf") {
+        const ospf = R().ospf!;
+        if (!n) {
+          ospf.passiveDefault = !neg;
+          ospf.activeExceptions = [];
+          ospf.passive = [];
+          this.commit();
+          return;
+        }
+        if (ospf.passiveDefault) {
+          const active = new Set(ospf.activeExceptions);
+          if (neg) active.add(n);
+          else active.delete(n);
+          ospf.activeExceptions = [...active];
+          this.commit();
+          return;
+        }
+      }
       if (!n) return;
       c.passive = neg ? c.passive.filter((x) => x !== n) : [...new Set([...c.passive, n])];
       this.commit();
@@ -1244,7 +1308,11 @@ export class CliSession {
     d({ modes: ["dhcp"], syntax: "default-router <ip:ip>", no: true, help: { "default-router": "Default routers" }, run: (a, neg) => void (pool().defaultRouter = neg ? undefined : a.ip) });
     d({ modes: ["dhcp"], syntax: "dns-server <ip:ip>", no: true, help: { "dns-server": "DNS servers" }, run: (a, neg) => void (pool().dns = neg ? undefined : a.ip) });
     d({ modes: ["dhcp"], syntax: "domain-name <name:word>", no: true, help: { "domain-name": "Domain name" }, run: (a, neg) => void (pool().domain = neg ? undefined : a.name) });
-    d({ modes: ["dhcp"], syntax: ["lease <d:num:0-365>", "lease <d:num:0-365> <h:num:0-23>", "lease infinite"], no: true, help: { lease: "Address lease time" }, run: (a, neg) => void (pool().lease = neg ? undefined : a.d ? Number(a.d) * 86400 + Number(a.h ?? 0) * 3600 : 0x7fffffff) });
+    d({ modes: ["dhcp"], syntax: ["lease <d:num:0-365>", "lease <d:num:0-365> <h:num:0-23>", "lease <d:num:0-365> <h:num:0-23> <m:num:0-59>", "lease infinite"], no: true, help: { lease: "Address lease time" }, run: (a, neg) => {
+      const seconds = a.d === undefined ? 0x7fffffff : Number(a.d) * 86400 + Number(a.h ?? 0) * 3600 + Number(a.m ?? 0) * 60;
+      if (!neg && !seconds) throw new Error("Invalid DHCP lease duration");
+      pool().lease = neg ? undefined : seconds;
+    } });
 
     // ------------------------------------------------------------ ACLs
     const aclDev = () => this.dev as Router | Switch;

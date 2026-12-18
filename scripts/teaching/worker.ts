@@ -6,8 +6,9 @@ const seed = Number(process.argv[3] ?? 17);
 let state = seed >>> 0;
 Math.random = () => (state = (1664525 * state + 1013904223) >>> 0) / 4294967296;
 (async () => {
-  if (!Number.isSafeInteger(seed) || !["saved", "hypothesis", "cold-arp"].includes(process.argv[2])) throw Error();
-  const result = await simulate(readFileSync(0), process.argv[2] === "hypothesis", process.argv[2] === "cold-arp");
+  const profile = process.argv[2];
+  if (!Number.isSafeInteger(seed) || !["saved", "restore", "hypothesis", "cold-arp"].includes(profile)) throw Error();
+  const result = await simulate(readFileSync(0), profile === "restore" ? "restore" : profile === "hypothesis", profile === "cold-arp");
   const safe = redact(result);
   safe.source.version = result.source.version;
   process.stdout.write(JSON.stringify({ ...safe, seed }) + "\n");

@@ -419,6 +419,22 @@ export class IpStack {
   private handleArp(iface: L3If, a: ArpPacket) {
     const virtual = this.hooks.virtualAddress?.(iface,a.targetIp);
     const forMe = !!virtual || (iface.ip && a.targetIp === iface.ip);
+    // DHCPRELEASE can be waiting for the gateway MAC when the client clears
+    // its IP. Finish only that queued datagram, without populating a stale
+    // ARP entry or releasing unrelated packets from the old configuration.
+    if (!forMe && a.op === "reply" && a.targetMac === iface.mac) {
+      const key = `${iface.name}|${a.senderIp}`;
+      const pending = this.pending.get(key);
+      if (pending?.packets.length) {
+        pending.packets = pending.packets.filter(p => {
+          const udp = p.payload;
+          if (p.src !== a.targetIp || udp.kind !== "udp" || udp.data.kind !== "dhcp" || udp.data.type !== "release") return true;
+          this.emitFrame(iface, a.senderMac, p);
+          return false;
+        });
+        if (!pending.packets.length) this.pending.delete(key);
+      }
+    }
     if (iface.ip && a.senderIp === iface.ip && a.senderMac !== iface.mac) this.hooks.onConflict?.(iface.ip, a.senderMac, iface);
     // Learn/refresh sender (only if for us or already known, like real stacks).
     if (a.senderIp !== ZERO_IP && (forMe || this.arp.has(a.senderIp))) {

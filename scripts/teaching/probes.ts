@@ -5,6 +5,7 @@ import type { Network } from "../../src/engine/network";
 import { Host } from "../../src/engine/devices/host";
 import { Router } from "../../src/engine/devices/router";
 import { Switch } from "../../src/engine/devices/switch";
+import { ImportBoundary } from "../../src/engine/devices/boundary";
 import { isValidIp } from "../../src/engine/addr";
 
 // Advance a few simulated milliseconds at a time. Bound both the event count
@@ -32,7 +33,45 @@ function leased(h: Host) {
   return h.dhcp.state === "bound" && !!lease && valid(lease.ip) && lease.ip === h.active.ip;
 }
 
-function dhcpChecks(net: Network, hosts: Host[], budget: Budget) {
+type InferredClients = ReadonlyMap<string, { gateway: string; dns: string }>;
+
+/** Observe actual forwarded DISCOVERs, not just configured helper addresses.
+ * Keep only distinct destinations, never frame payloads or student identifiers. */
+export function observeDhcpRelays(net: Network) {
+  const byMac = new Map<string, Set<string>>();
+  const stop = net.on(e => {
+    if (e.type !== "delivered" || e.tx.status !== "delivered") return;
+    const ip = e.tx.frame.payload;
+    if (ip.kind !== "ipv4" || ip.payload.kind !== "udp" || ip.payload.data.kind !== "dhcp") return;
+    const msg = ip.payload.data;
+    if (!msg.relayIp || msg.type !== "discover") return;
+    const targets = byMac.get(msg.clientMac) ?? new Set<string>();
+    if (targets.size <= 16) targets.add(ip.dst);
+    byMac.set(msg.clientMac, targets);
+  });
+  return { byMac, stop };
+}
+
+// A cable path is only a necessary condition. A cut at an unmodeled device is
+// evidence of a simulation limit, never evidence of an actual ACL or ASA drop.
+function components(net: Network, includeBoundaries: boolean) {
+  const groups = new Map<string, string>();
+  for (const d of net.devices.values()) {
+    if (groups.has(d.id) || (!includeBoundaries && d instanceof ImportBoundary)) continue;
+    const pending = [d];
+    groups.set(d.id, d.id);
+    for (const current of pending) for (const p of current.ports) {
+      if (!p.link || p.link.cable === "console") continue;
+      const other = p.link.other(p).device;
+      if (groups.has(other.id) || (!includeBoundaries && other instanceof ImportBoundary)) continue;
+      groups.set(other.id, d.id);
+      pending.push(other);
+    }
+  }
+  return groups;
+}
+
+function dhcpChecks(net: Network, hosts: Host[], budget: Budget, inferred: InferredClients, relays: ReturnType<typeof observeDhcpRelays>) {
   const clients = hosts.filter((h) => h.ipConfig.mode === "dhcp");
   const servers = [...net.devices.values()].filter(
     (d): d is Host | Router | Switch =>
@@ -64,6 +103,12 @@ function dhcpChecks(net: Network, hosts: Host[], budget: Budget) {
     budget.until(net, 5400, () => retry.every(leased));
   } finally {
     off();
+    relays.stop();
+  }
+  const wired = components(net, true), modeled = components(net, false);
+  const serverByIp = new Map<string, string | null>();
+  for (const d of servers) for (const iface of d.stack.interfaces()) {
+    if (iface.ip) serverByIp.set(iface.ip, serverByIp.has(iface.ip) ? null : d.id);
   }
   const rows = clients.map((h) => {
     const lease = leased(h) ? h.dhcp.lease : undefined;
@@ -74,12 +119,23 @@ function dhcpChecks(net: Network, hosts: Host[], budget: Budget) {
         })
       : [];
     const server = owners.length === 1 ? owners[0].id : undefined;
-    const status = server ? "verified" : lease ? "bound" : budget.limited || !h.powered || !h.nic.isUp ? "incomplete" : "unbound";
+    const destinations = [...(relays.byMac.get(h.nic.mac) ?? [])];
+    const relayTargets = destinations.flatMap(ip => serverByIp.get(ip) || []);
+    const boundaryLimited = !lease && destinations.length > 0 && destinations.length <= 16 && relayTargets.length === destinations.length
+      && relayTargets.every(id => wired.get(id) === wired.get(h.id) && modeled.get(id) !== modeled.get(h.id));
+    const status = server ? "verified" : lease ? "bound" : budget.limited || !h.powered || !h.nic.isUp || boundaryLimited ? "incomplete" : "unbound";
+    const expected = inferred.get(h.id);
     return {
       device: h.id,
+      inferred: !!expected,
+      optionsMatch: expected && lease ? expected.gateway === lease.router && expected.dns === lease.dns : undefined,
       server,
       ip: lease?.ip,
       gateway: lease?.router,
+      relay: lease?.relay,
+      relayTargets: [...new Set(relayTargets)].slice(0, 16),
+      boundaryLimited,
+      exchange: [...h.dhcp.exchange],
       status,
       link: h.powered && h.nic.isUp,
       conflict: !!h.ipConflict,
@@ -90,6 +146,11 @@ function dhcpChecks(net: Network, hosts: Host[], budget: Budget) {
     clients: clients.length,
     bound: clients.filter(leased).length,
     verified: rows.filter((r) => r.status === "verified").length,
+    inferred: rows.filter((r) => r.inferred).length,
+    inferredVerified: rows.filter((r) => r.status === "verified" && r.optionsMatch && !r.conflict).length,
+    unbound: rows.filter((r) => r.status === "unbound").length,
+    incomplete: rows.filter((r) => r.status === "incomplete").length,
+    boundaryLimited: rows.filter((r) => r.boundaryLimited).length,
     retried: retry.length,
     probes: rows.sort((a, b) => b.dora.length - a.dora.length).slice(0, 16),
   };
@@ -314,10 +375,10 @@ function probe(net: Network, r: Router, { source, target }: Pair, budget: Budget
   };
 }
 
-export function runServices(net: Network) {
+export function runServices(net: Network, inferred: InferredClients = new Map(), relays = observeDhcpRelays(net)) {
   const budget = new Budget();
   const hosts = [...net.devices.values()].filter((d): d is Host => d instanceof Host);
-  const dhcp = dhcpChecks(net, hosts, budget);
+  const dhcp = dhcpChecks(net, hosts, budget, inferred, relays);
   const routers = [...net.devices.values()].filter(
     (d): d is Router =>
       d instanceof Router &&

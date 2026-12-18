@@ -9,12 +9,12 @@ import { IpStack, type L3If, type StaticRoute } from "../ipstack";
 import { Device, Port, type DeviceConfig, type DeviceKind } from "../network";
 import { frameBytes, nextUid, type Bpdu, type EthernetFrame } from "../packets";
 import { IosDevice, LLDP_MAC, STP_MAC, defaultIos, isBroadcastOrMulticast, type IosCommon } from "./ios";
-import { RoutingProcesses, type RoutingConfig, defaultRouting } from "./routing";
+import { RoutingProcesses, type RoutingConfig, type OspfInterfaceSettings, defaultRouting } from "./routing";
 import { DhcpServer, type DhcpPool, relayDhcp, relayDhcpReply } from "../services";
 import { AclEngine, type AclConfig } from "./acl";
 import { CHANNEL_PERIOD, ChannelPort, type ChannelMode } from "./channel";
 
-export interface SwitchPortConfig {
+export interface SwitchPortConfig extends OspfInterfaceSettings {
   mode: "access" | "trunk" | "dynamic";
   accessVlan: number;
   voiceVlan?: number;
@@ -37,6 +37,7 @@ export interface SwitchPortConfig {
   };
   stpCost?: number;
   channelGroup?: number;
+  lacpPriority?: number;
   channelMode?: ChannelMode;
   /** Automatically created Port-channel follows its first configured member. */
   channelInherited?: boolean;
@@ -47,7 +48,7 @@ export interface SwitchPortConfig {
   errDisabled?: string;
 }
 
-export interface SviConfig {
+export interface SviConfig extends OspfInterfaceSettings {
   ip?: string;
   mask?: string;
   shutdown: boolean;
@@ -58,7 +59,12 @@ export interface SviConfig {
 }
 
 export interface SwitchConfig extends DeviceConfig {
+  /** Original FastEthernet ports mapped to the virtual Gigabit chassis. */
+  fastEthernetPorts?: string[];
   autoMdix?: boolean;
+  /** Physical inventory of a mapped PT chassis, independent of cable choice. */
+  copperUplinks?: string[];
+  lacpPriority?: number;
   dhcpPools: DhcpPool[];
   dhcpExcluded: { from: string; to: string }[];
   standby?: StandbyConfig;
@@ -162,6 +168,8 @@ export class Switch extends IosDevice {
     this.stack = new IpStack(this, false, () => this.l3Interfaces());
     this.stack.dropOnArpMiss = false;
     this.routing = new RoutingProcesses(this, this.stack, () => this.cfg.routing);
+    this.routing.ospfSettings = (n) => n.startsWith("Vlan") ? this.cfg.svis[Number(n.slice(4))] : this.cfg.ports[n];
+    this.routing.speedOf = (n) => this.port(n)?.oper.speed ?? 100;
     this.dhcpServer = new DhcpServer(this.stack);
     this.standby = new Standby(this.stack, () => this.cfg.standby ?? {});
     this.acl = new AclEngine(() => this.cfg.acls);
@@ -294,7 +302,7 @@ export class Switch extends IosDevice {
 
   private mirrorMembers(po: ChannelPort) {
     for (const m of po.states) m.port.stpState = m.state === "P" ? (this.portCfg(po).routed ? "forwarding" : po.stpState)
-      : m.state === "s" ? "blocking" : "disabled";
+      : m.state === "s" || m.state === "H" ? "blocking" : "disabled";
   }
 
   refreshChannels() {
@@ -359,6 +367,9 @@ export class Switch extends IosDevice {
     this.autoMdix = this.cfg.autoMdix ?? false;
     for (const p of this.ports) {
       if (p.media === "console") continue;
+      if (p.name.startsWith("GigabitEthernet") && this.cfg.fastEthernetPorts?.includes(p.name)) p.speed = 100;
+      if (this.layer3 && p.name.startsWith("GigabitEthernet1/1/"))
+        p.media = this.cfg.copperUplinks?.includes(p.name) ? "copper" : "fiber";
       const c = this.portCfg(p);
       p.adminUp = !c.shutdown;
       p.description = c.description;
@@ -841,7 +852,7 @@ export class Switch extends IosDevice {
   }
 
   factoryReset() {
-    this.cfg = this.defaultConfig();
+    this.cfg = { ...this.defaultConfig(), copperUplinks: this.cfg.copperUplinks, fastEthernetPorts: this.cfg.fastEthernetPorts };
     this.ios = defaultIos();
     this.hostname = this.layer3 ? "Switch" : "Switch";
     this.cfg.hostname = this.hostname;

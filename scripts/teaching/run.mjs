@@ -25,7 +25,7 @@ function read() {
   return readFileSync(file);
 }
 try {
-  if (!["saved", "hypothesis", "cold-arp"].includes(profile) || !/^\d{1,9}$/.test(seed)) throw Error();
+  if (!["saved", "restore", "hypothesis", "cold-arp"].includes(profile) || !/^\d{1,9}$/.test(seed)) throw Error();
   const input = read();
   if (!input.length || input.length > limit) throw Error();
   const child = spawnSync(process.execPath, ["--permission", "--max-old-space-size=384", worker, profile, seed], {

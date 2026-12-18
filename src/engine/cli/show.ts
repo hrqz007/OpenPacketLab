@@ -3,7 +3,7 @@
 
 import { macDotted, maskToPrefix, networkOf, wildcardToMask } from "../addr";
 import type { Route } from "../ipstack";
-import { OSPF_DEFAULT_PATHS, RIP_DEFAULT_PATHS } from "../devices/routing";
+import { OSPF_DEFAULT_PATHS, RIP_DEFAULT_PATHS, type OspfInterfaceSettings } from "../devices/routing";
 import { formatEntry } from "../devices/acl";
 import type { IosDevice } from "../devices/ios";
 import { Router, shortIfName } from "../devices/router";
@@ -273,7 +273,7 @@ export function showTrunk(sw: Switch): string {
 export function showEtherChannelSummary(sw: Switch): string {
   const groups = sw.etherChannels();
   const lines = [
-    "Flags: D - down, P - bundled, s - suspended, U - in use, S - Layer 2, R - Layer 3",
+    "Flags: D - down, P - bundled, s - suspended, H - LACP hot standby, U - in use, S - Layer 2, R - Layer 3",
     "Number of channel-groups in use: " + groups.length,
     "Group  Port-channel  Protocol  Ports",
   ];
@@ -282,6 +282,7 @@ export function showEtherChannelSummary(sw: Switch): string {
     const ports = members.map(m => m.port.short + "(" + m.state + ")").join(" ");
     lines.push(pad(group, 7) + pad(name, 14) + pad(protocol, 10) + ports);
     for (const m of members) if (m.reason) lines.push("  " + m.port.short + ": " + m.reason);
+    for (const note of port.diagnostics()) lines.push("  " + port.short + ": " + note);
   }
   return lines.join("\n");
 }
@@ -377,8 +378,9 @@ export function showOspfNeighbor(r: Router | Switch): string {
   const lines = [`${pad("Neighbor ID", 16)}${pad("Pri", 5)}${pad("State", 17)}${pad("Dead Time", 11)}${pad("Address", 16)}Interface`];
   const now = r.net?.time ?? 0;
   for (const n of r.routing.ospfNeighbors.values()) {
-    const dead = Math.max(0, 40 - Math.floor((now - n.lastHello) / 1000));
-    lines.push(`${pad(n.rid, 16)}${pad(n.priority, 5)}${pad(n.state === "FULL" ? "FULL/  -" : n.state + "/  -", 17)}${pad(`00:00:${String(dead).padStart(2, "0")}`, 11)}${pad(n.ip, 16)}${n.iface}`);
+    const dead = Math.max(0, n.dead - Math.floor((now - n.lastHello) / 1000));
+    const time = [Math.floor(dead / 3600), Math.floor(dead / 60) % 60, dead % 60].map((t) => String(t).padStart(2, "0")).join(":");
+    lines.push(`${pad(n.rid, 16)}${pad(n.priority, 5)}${pad(n.state === "FULL" ? "FULL/  -" : n.state + "/  -", 17)}${pad(time, 11)}${pad(n.ip, 16)}${n.iface}`);
   }
   return lines.join("\n");
 }
@@ -538,6 +540,15 @@ function aclLines(dev: Router | Switch): string[] {
   return out;
 }
 
+function ospfLines(i: OspfInterfaceSettings) {
+  const lines: string[] = [];
+  if (i.ospf) lines.push(` ip ospf ${i.ospf.pid} area ${i.ospf.area}`);
+  if (i.ospfCost) lines.push(` ip ospf cost ${i.ospfCost}`);
+  if (i.ospfHello) lines.push(` ip ospf hello-interval ${i.ospfHello}`);
+  if (i.ospfDead) lines.push(` ip ospf dead-interval ${i.ospfDead}`);
+  return lines;
+}
+
 function routingLines(dev: Router | Switch): string[] {
   const out: string[] = [];
   const c = dev.cfg.routing;
@@ -556,6 +567,10 @@ function routingLines(dev: Router | Switch): string[] {
     if (c.ospf.routerId) out.push(` router-id ${c.ospf.routerId}`);
     out.push(" log-adjacency-changes");
     if (c.ospf.refBandwidth !== 100) out.push(` auto-cost reference-bandwidth ${c.ospf.refBandwidth}`);
+    if (c.ospf.passiveDefault) {
+      out.push(" passive-interface default");
+      for (const name of c.ospf.activeExceptions ?? []) out.push(" no passive-interface " + name);
+    }
     for (const p of c.ospf.passive) out.push(` passive-interface ${p}`);
     for (const n of c.ospf.networks) out.push(` network ${n.network} ${n.wildcard} area ${n.area}`);
     if (c.ospf.defaultOriginate) out.push(" default-information originate");
@@ -592,7 +607,10 @@ export function runningConfig(dev: IosDevice): string {
       if (p.network) out.push(` network ${p.network} ${p.mask}`);
       if (p.defaultRouter) out.push(` default-router ${p.defaultRouter}`);
       if (p.dns) out.push(` dns-server ${p.dns}`);
-      if (p.lease !== undefined) out.push(p.lease === 0x7fffffff ? " lease infinite" : " lease " + Math.floor(p.lease / 86400) + " " + Math.floor(p.lease % 86400 / 3600));
+      if (p.lease !== undefined) {
+        const minutes = Math.floor(p.lease % 3600 / 60);
+        out.push(p.lease === 0x7fffffff ? " lease infinite" : " lease " + Math.floor(p.lease / 86400) + " " + Math.floor(p.lease % 86400 / 3600) + (minutes ? " " + minutes : ""));
+      }
       if (p.domain) out.push(` domain-name ${p.domain}`);
       out.push("!");
     }
@@ -616,7 +634,7 @@ export function runningConfig(dev: IosDevice): string {
       if (i.aclOut) out.push(` ip access-group ${i.aclOut} out`);
       out.push(...standbyLines(c.standby, name));
       if (i.nat) out.push(` ip nat ${i.nat}`);
-      if (i.ospfCost) out.push(` ip ospf cost ${i.ospfCost}`);
+      out.push(...ospfLines(i));
       const p = dev.port(name);
       if (i.mtu && i.mtu !== 1500) out.push(` mtu ${i.mtu}`);
       if (p && p.media === "copper") out.push(` duplex ${i.duplex ?? "auto"}`, ` speed ${i.speed ?? "auto"}`);
@@ -639,6 +657,7 @@ export function runningConfig(dev: IosDevice): string {
     const c = sw.cfg;
     out.push(...commonUsers(dev));
     if (sw.layer3 && c.ipRouting) out.push("ip routing", "!");
+    if (c.lacpPriority !== undefined) out.push("lacp system-priority " + c.lacpPriority, "!");
     for (const e of c.ports ? [] : []) out.push(e);
     out.push(`spanning-tree mode ${c.stp.mode}`);
     if (c.stp.priority !== 32768) out.push(`spanning-tree vlan 1 priority ${c.stp.priority}`);
@@ -651,8 +670,11 @@ export function runningConfig(dev: IosDevice): string {
       if (i.description) out.push(` description ${i.description}`);
       if (i.routed) {
         out.push(" no switchport");
+        if (i.bandwidth) out.push(` bandwidth ${i.bandwidth}`);
+        out.push(...ospfLines(i));
         if (i.ip && i.mask) out.push(` ip address ${i.ip} ${i.mask}`);
         else out.push(" no ip address");
+        out.push(...standbyLines(c.standby, p.name));
       } else {
         if (i.mode === "access" && i.accessVlan !== 1) out.push(` switchport access vlan ${i.accessVlan}`);
         if (i.voiceVlan) out.push(` switchport voice vlan ${i.voiceVlan}`);
@@ -674,6 +696,7 @@ export function runningConfig(dev: IosDevice): string {
       if (i.speed !== "auto") out.push(` speed ${i.speed}`);
       if (i.duplex !== "auto") out.push(` duplex ${i.duplex}`);
       if (i.autoMdix !== undefined) out.push(i.autoMdix ? " mdix auto" : " no mdix auto");
+      if (i.lacpPriority !== undefined) out.push(" lacp port-priority " + i.lacpPriority);
       if (i.channelGroup && i.channelMode) out.push(" channel-group " + i.channelGroup + " mode " + i.channelMode);
       else if (i.channelGroup) out.push(" ! channel-group " + i.channelGroup + " mode unknown");
       if (i.shutdown) out.push(" shutdown");
@@ -681,6 +704,8 @@ export function runningConfig(dev: IosDevice): string {
     }
     for (const [k, s] of Object.entries(c.svis)) {
       out.push(`interface Vlan${k}`);
+      if (s.bandwidth) out.push(` bandwidth ${s.bandwidth}`);
+      out.push(...ospfLines(s));
       if (s.description) out.push(` description ${s.description}`);
       if (s.ip && s.mask) out.push(` ip address ${s.ip} ${s.mask}`);
       else out.push(" no ip address");

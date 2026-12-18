@@ -2,7 +2,7 @@
 // Application services shared by servers and network devices: DHCP server and
 // relay, DNS server and resolver, HTTP server.
 
-import { BROADCAST_IP, inNetwork, intToIp, ipToInt, isValidIp, networkOf, broadcastOf, type MAC } from "./addr";
+import { BROADCAST_IP, inNetwork, intToIp, ipToInt, isValidIp, isValidMask, networkOf, broadcastOf, type MAC } from "./addr";
 import type { IpStack, L3If } from "./ipstack";
 import type { DhcpMessage, DnsMessage, Ipv4Packet, UdpDatagram } from "./packets";
 
@@ -28,13 +28,14 @@ export interface DhcpBinding {
   mac: MAC;
   pool: string;
   expires: number;
+  xid?: number;
 }
 
 export class DhcpServer {
   pools: DhcpPool[] = [];
   excluded: { from: string; to: string }[] = [];
   bindings = new Map<MAC, DhcpBinding>();
-  private offered = new Map<MAC, { ip: string; pool: DhcpPool; time: number }>();
+  private offered = new Map<MAC, { ip: string; pool: DhcpPool; time: number; xid: number }>();
   enabled = true;
   conflicts: string[] = [];
 
@@ -64,26 +65,32 @@ export class DhcpServer {
   }
 
   poolFor(addr: string): DhcpPool | undefined {
-    return this.pools.find((p) => p.network && p.mask && inNetwork(addr, p.network, p.mask));
+    if (!isValidIp(addr)) return;
+    let best: DhcpPool | undefined;
+    for (const p of this.pools) {
+      if (isValidIp(p.network) && isValidMask(p.mask) && inNetwork(addr, p.network, p.mask)
+        && (!best || ipToInt(p.mask) > ipToInt(best.mask))) best = p;
+    }
+    return best;
   }
 
   private allocate(pool: DhcpPool, mac: MAC, requested?: string): string | undefined {
     const existing = this.bindings.get(mac);
-    if (existing && existing.pool === pool.name) return existing.ip;
     const net = ipToInt(networkOf(pool.network, pool.mask));
     const bc = ipToInt(broadcastOf(pool.network, pool.mask));
     let first = net + 1;
     let last = bc - 1;
     if (pool.start && isValidIp(pool.start)) {
       first = Math.max(first, ipToInt(pool.start));
-      if (pool.max) last = Math.min(last, first + pool.max - 1);
+      if (pool.max !== undefined) last = Math.min(last, ipToInt(pool.start) + pool.max - 1);
     }
     const own = new Set(this.stack.interfaces().map((i) => i.ip));
     const ok = (ip: string) =>
       !this.isExcluded(ip) && !this.inUse(ip, mac) && !own.has(ip) && ip !== pool.defaultRouter && ip !== pool.dns;
-    if (requested && isValidIp(requested)) {
-      const r = ipToInt(requested);
-      if (r >= first && r <= last && ok(requested)) return requested;
+    for (const candidate of [existing?.pool === pool.name ? existing.ip : undefined, requested]) {
+      if (!candidate || !isValidIp(candidate)) continue;
+      const r = ipToInt(candidate);
+      if (r >= first && r <= last && ok(candidate)) return candidate;
     }
     for (let n = first; n <= last && n - first < 65536; n++) {
       const ip = intToIp(n);
@@ -97,15 +104,21 @@ export class DhcpServer {
     if (!this.enabled) return false;
     this.expire();
     if (msg.type !== "discover" && msg.type !== "request" && msg.type !== "release") return false;
-    const anchor = msg.relayIp ?? iface.ip;
-    if (!anchor) return false;
-    const pool = this.poolFor(anchor);
-    if (!pool) return false;
-    const now = this.stack.now;
+    // A relayed client unicasts its RELEASE to the server, whose receiving
+    // interface can be in another subnet. Validate against the actual lease.
     if (msg.type === "release") {
-      this.bindings.delete(msg.clientMac);
+      const b = this.bindings.get(msg.clientMac);
+      if (b && pkt.src === b.ip && (!msg.serverIp || this.stack.isLocalIp(msg.serverIp))) {
+        this.bindings.delete(msg.clientMac);
+        this.offered.delete(msg.clientMac);
+      }
       return true;
     }
+    const anchor = msg.relayIp ?? msg.clientIp ?? iface.ip;
+    if (!anchor) return false;
+    const pool = this.poolFor(anchor);
+    if (!pool || (pool.lease ?? 86400) <= 0) return false;
+    const now = this.stack.now;
     const reply = (type: DhcpMessage["type"], ip?: string) => {
       const m: DhcpMessage = {
         kind: "dhcp",
@@ -122,29 +135,36 @@ export class DhcpServer {
         relayIp: msg.relayIp,
       };
       if (msg.relayIp) this.stack.sendUdp(msg.relayIp, 67, 67, m, { src: iface.ip });
+      else if (msg.clientIp && type === "ack") this.stack.sendUdp(msg.clientIp, 67, 68, m, { src: iface.ip });
       else this.stack.sendUdp(BROADCAST_IP, 67, 68, m, { src: iface.ip, iface });
     };
     if (msg.type === "discover") {
       const ip = this.allocate(pool, msg.clientMac, msg.requestedIp);
       if (!ip) return true; // pool exhausted
-      this.offered.set(msg.clientMac, { ip, pool, time: now });
+      this.offered.set(msg.clientMac, { ip, pool, time: now, xid: msg.xid });
       reply("offer", ip);
       return true;
     }
     // request
+    const offer = this.offered.get(msg.clientMac);
     if (msg.serverIp && !this.stack.isLocalIp(msg.serverIp)) {
-      this.offered.delete(msg.clientMac); // client chose another server
+      if (offer?.xid === msg.xid) this.offered.delete(msg.clientMac); // client chose another server
       return true;
     }
-    const want = msg.requestedIp;
-    const offer = this.offered.get(msg.clientMac);
-    const ip = want && (offer?.ip === want || this.bindings.get(msg.clientMac)?.ip === want) ? want : this.allocate(pool, msg.clientMac, want);
+    const want = msg.requestedIp ?? msg.clientIp;
+    // RFC 2131 §4.3.2. During selection bind only the chosen offer. Duplicate
+    // requests via redundant relays may arrive after the first ACK.
+    const bound = this.bindings.get(msg.clientMac);
+    const selected = offer?.xid === msg.xid && offer.ip === want && offer.pool === pool;
+    const duplicate = bound?.xid === msg.xid && bound.ip === want && bound.pool === pool.name;
+    if (msg.serverIp && (!want || (!selected && !duplicate))) return true;
+    const ip = this.allocate(pool, msg.clientMac, want);
     if (!ip || (want && ip !== want) || !inNetwork(ip, pool.network, pool.mask)) {
       reply("nak");
       return true;
     }
     this.offered.delete(msg.clientMac);
-    this.bindings.set(msg.clientMac, { ip, mac: msg.clientMac, pool: pool.name, expires: now + (pool.lease ?? 86400) * 1000 });
+    this.bindings.set(msg.clientMac, { ip, mac: msg.clientMac, pool: pool.name, xid: msg.xid, expires: now + (pool.lease ?? 86400) * 1000 });
     reply("ack", ip);
     return true;
   }
@@ -179,15 +199,21 @@ export interface DhcpLease {
   dns?: string;
   domain?: string;
   server?: string;
+  relay?: string;
 }
 
 export class DhcpClient {
   state: "idle" | "selecting" | "requesting" | "bound" | "failed" = "idle";
   xid = 0;
   lease?: DhcpLease;
+  /** Client-side events for the current transaction only, independent of probe retries. */
+  exchange: DhcpMessage["type"][] = [];
   private attempts = 0;
   private offer?: DhcpMessage;
+  private renewal?: "renew" | "rebind";
+  private requestTime = 0;
   onBound?: (l: DhcpLease) => void;
+  onExpired?: () => void;
   onFail?: () => void;
 
   constructor(
@@ -197,6 +223,7 @@ export class DhcpClient {
   ) {}
 
   start() {
+    this.renewal = undefined;
     this.state = "selecting";
     this.attempts = 0;
     this.lease = undefined;
@@ -204,21 +231,26 @@ export class DhcpClient {
   }
 
   stop() {
+    this.renewal = undefined;
     this.state = "idle";
     this.xid = 0;
+    this.lease = undefined;
+    this.offer = undefined;
+    this.exchange = [];
   }
 
   release() {
     if (this.lease?.server) {
-      this.stack.sendUdp(this.lease.server, 68, 67, { kind: "dhcp", type: "release", xid: this.xid, clientMac: this.mac() });
+      this.stack.sendUdp(this.lease.server, 68, 67, { kind: "dhcp", type: "release", xid: this.xid, clientMac: this.mac(), serverIp: this.lease.server });
     }
-    this.lease = undefined;
-    this.state = "idle";
+    this.stop();
   }
 
   private discover() {
     if (this.state !== "selecting") return;
     this.attempts++;
+    this.offer = undefined;
+    this.exchange = ["discover"];
     this.xid = Math.floor(Math.random() * 0x7fffffff);
     const xid = this.xid;
     this.stack.sendUdp(BROADCAST_IP, 68, 67, { kind: "dhcp", type: "discover", xid, clientMac: this.mac() }, { src: "0.0.0.0", iface: this.iface() });
@@ -242,11 +274,41 @@ export class DhcpClient {
     });
   }
 
+  /** RFC 2131 §4.4.5. Use fixed T1 and T2 for repeatable teaching runs.
+   * The active lease is usable while waiting, but never past its expiry. */
+  private maintain(lease: DhcpLease, seconds: number) {
+    if (seconds === 0x7fffffff || !lease.server) return;
+    const t2 = this.requestTime + seconds * 875, end = this.requestTime + seconds * 1000;
+    const tick = () => {
+      if (this.lease !== lease || this.state !== "bound") return;
+      const now = this.stack.now;
+      if (now >= end) {
+        this.onExpired?.();
+        this.start();
+        return;
+      }
+      const rebind = now >= t2;
+      this.renewal = rebind ? "rebind" : "renew";
+      this.requestTime = now;
+      this.xid = Math.floor(Math.random() * 0x7fffffff);
+      this.exchange = ["request"];
+      this.stack.sendUdp(rebind ? BROADCAST_IP : lease.server!, 68, 67,
+        { kind: "dhcp", type: "request", xid: this.xid, clientMac: this.mac(), clientIp: lease.ip },
+        { src: lease.ip, iface: rebind ? this.iface() : undefined });
+      const remaining = (rebind ? end : t2) - now;
+      this.stack.owner.schedule(Math.min(remaining, Math.max(60000, remaining / 2)), tick);
+    };
+    this.stack.owner.schedule(Math.max(0, this.requestTime + seconds * 500 - this.stack.now), tick);
+  }
+
   handle(msg: DhcpMessage) {
     if (msg.xid !== this.xid || msg.clientMac !== this.mac()) return;
     if (msg.type === "offer" && this.state === "selecting") {
+      if (!isValidIp(msg.serverIp) || !isValidIp(msg.yourIp) || msg.yourIp === "0.0.0.0") return;
+      this.exchange.push("offer", "request");
       this.offer = msg;
       this.state = "requesting";
+      this.requestTime = this.stack.now;
       this.stack.sendUdp(
         BROADCAST_IP,
         68,
@@ -254,11 +316,25 @@ export class DhcpClient {
         { kind: "dhcp", type: "request", xid: this.xid, clientMac: this.mac(), requestedIp: msg.yourIp, serverIp: msg.serverIp, relayIp: undefined },
         { src: "0.0.0.0", iface: this.iface() },
       );
-    } else if (msg.type === "ack" && this.state === "requesting") {
+      return;
+    }
+    const selected = this.state === "requesting" && msg.serverIp === this.offer?.serverIp;
+    const renewing = this.renewal && (this.renewal === "rebind" || msg.serverIp === this.lease?.server);
+    if ((!selected && !renewing) || !isValidIp(msg.serverIp)) return;
+    if (msg.type === "ack") {
+      const wanted = selected ? this.offer?.yourIp : this.lease?.ip;
+      if (!msg.yourIp || msg.yourIp !== wanted || !msg.mask || !isValidMask(msg.mask) || (msg.lease ?? 86400) <= 0) return;
+      this.exchange.push("ack");
+      this.renewal = undefined;
       this.state = "bound";
-      this.lease = { ip: msg.yourIp!, mask: msg.mask!, router: msg.router, dns: msg.dns, domain: msg.domain, server: msg.serverIp ?? this.offer?.serverIp };
+      this.lease = { ip: msg.yourIp, mask: msg.mask, router: msg.router, dns: msg.dns, domain: msg.domain, server: msg.serverIp, relay: msg.relayIp };
       this.onBound?.(this.lease);
+      this.maintain(this.lease, msg.lease ?? 86400);
     } else if (msg.type === "nak") {
+      this.exchange.push("nak");
+      if (renewing) this.onExpired?.();
+      this.lease = undefined;
+      this.renewal = undefined;
       this.state = "selecting";
       this.stack.owner.schedule(1000, () => this.discover());
     }

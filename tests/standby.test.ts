@@ -75,7 +75,60 @@ describe("HSRP teaching subset", () => {
     for (const d of [a, b]) {
       expect(d.standby.rows()[0].peers).toBe(0);
       expect(d.standby.rows()[0].mismatches).toBeGreaterThan(0);
+      expect(d.standby.diagnostics().map(d => d.issue)).toContain(same ? "version-mismatch" : "vip-mismatch");
     }
+  });
+  it("isolates unrelated groups and expires an observed same-VIP group conflict", () => {
+    const { lab, a, b } = pair();
+    cmd(b, "conf t", "int gi0/0", "standby 8 ip 10.1.0.253", "standby 8 timers 1 4");
+    lab.run(5000);
+    expect(a.standby.diagnostics()).toEqual([]);
+    cmd(b, "conf t", "int gi0/0", "standby 8 ip 10.1.0.254");
+    lab.run(5000);
+    expect(a.standby.diagnostics()).toEqual([{ name: "GigabitEthernet0/0", group: 7, issue: "group-mismatch" }]);
+    cmd(b, "conf t", "int gi0/0", "standby 8 ip 10.1.0.253");
+    lab.run(6000);
+    expect(a.standby.diagnostics()).toEqual([]);
+    expect(a.standby.rows()[0].peers).toBe(1);
+  });
+  it("reports different Hello timers as an observation without dropping a healthy peer", () => {
+    const { a, b, lab } = pair();
+    cmd(b, "conf t", "int gi0/0", "standby 7 timers 2 7");
+    lab.run(7000);
+    for (const d of [a, b]) {
+      expect(d.standby.rows()[0].peers).toBe(1);
+      expect(d.standby.diagnostics().map(x => x.issue)).toEqual(["timer-mismatch"]);
+    }
+  });
+  it("does not count duplicate interface IP addresses as a protected gateway", () => {
+    const { a, b, lab } = pair();
+    routerIf(b, "GigabitEthernet0/0", "10.1.0.1");
+    lab.run(7000);
+    for (const d of [a, b]) {
+      expect(d.standby.rows()[0].peers).toBe(0);
+      expect(d.standby.diagnostics().map(x => x.issue)).toContain("duplicate-interface-address");
+    }
+  });
+  it("tracks two uplinks cumulatively, replaces each decrement and removes just the requested one", () => {
+    const { a, b, lab } = pair();
+    cmd(a, "conf t", "int gi0/0", "standby 7 track gi0/1 30", "standby 7 track gi0/2 8", "standby 7 track gi0/1");
+    lab.run(6000);
+    expect(a.standby.rows()[0]).toMatchObject({ configuredPriority: 115, priority: 97, role: "Standby" });
+    expect(b.standby.rows()[0].role).toBe("Active");
+    expect(a.standby.rows()[0].tracking).toHaveLength(2);
+    const { net } = loadProject(serializeProject(lab.net, { name: "two uplinks" }));
+    const restored = net.devices.get(a.id) as Router;
+    expect(cmd(restored, "sh run")).toContain("standby 7 track GigabitEthernet0/1 10");
+    expect(cmd(restored, "sh run")).toContain("standby 7 track GigabitEthernet0/2 8");
+    cmd(a, "conf t", "int gi0/0", "no standby 7 track gi0/1");
+    lab.run(6000);
+    expect(a.standby.rows()[0]).toMatchObject({ priority: 107, role: "Active" });
+    expect(a.standby.rows()[0].tracking).toEqual([{ iface: "GigabitEthernet0/2", decrement: 8, up: false }]);
+    routerIf(a, "GigabitEthernet0/2", "10.6.0.1");
+    lab.link(a, "Gi0/2", lab.pc("upstream", "10.6.0.2"), "Fa0");
+    lab.run(3000);
+    expect(a.standby.rows()[0].priority).toBe(115);
+    expect(a.standby.rows()[0].tracking[0].up).toBe(true);
   });
   it("reacts to a tracked interface and persists groups, not live elections", () => {
     const { lab, a, b } = pair();

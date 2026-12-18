@@ -7,7 +7,7 @@ import { frameBytes, nextUid, type ChannelPdu, type EthernetFrame } from "../pac
 import type { Switch, SwitchPortConfig } from "./switch";
 
 export type ChannelMode = ChannelPdu["mode"] | "on";
-export type ChannelMember = { port: Port; state: "P" | "s" | "D"; reason?: string };
+export type ChannelMember = { port: Port; state: "P" | "s" | "D" | "H"; reason?: string };
 export const CHANNEL_PERIOD = 2000;
 
 function protocol(mode: ChannelMode): "-" | ChannelPdu["protocol"] {
@@ -36,12 +36,21 @@ function sameVlans(a: SwitchPortConfig["allowed"], b: SwitchPortConfig["allowed"
   return set.size === new Set(b).size && b.every((v) => set.has(v));
 }
 
+function downReason(p: Port) {
+  if (!p.link || !p.peer) return "not connected";
+  if (!p.device.powered || !p.peer.device.powered) return "device powered off";
+  if (!p.adminUp || !p.peer.adminUp) return "physical port disabled";
+  if (!p.link.compatible) return "incompatible media or cabling";
+  if (p.link.speedMismatch) return "speed mismatch";
+  return "physical port unavailable";
+}
+
 export class ChannelPort extends Port {
   private learned = new Map<Port, { peer: Port; localMode: ChannelMode; pdu: ChannelPdu; time: number }>();
   members: Port[] = [];
   active: Port[] = [];
   states: ChannelMember[] = [];
-  protocol: "-" | "LACP" | "PAgP" | "mixed" = "mixed";
+  protocol: "-" | "LACP" | "PAgP" | "mixed" | "unknown" = "unknown";
 
   constructor(
     readonly sw: Switch,
@@ -112,13 +121,15 @@ export class ChannelPort extends Port {
     if (!this.adminUp) return "logical interface disabled";
     if (!c.channelMode) return "channel mode unknown";
     if (this.protocol === "mixed") return "mixed protocols";
+    if (this.protocol === "unknown") return "channel mode unknown";
     if (p.oper.duplex !== "full") return "requires full duplex";
     if (c.routed !== this.cfg.routed || c.ip) return "routed member mismatch";
     if (!c.routed) {
       if (c.mode !== "dynamic" && this.cfg.mode !== "dynamic" && c.mode !== this.cfg.mode) return "switchport mode mismatch";
       if (this.cfg.mode === "trunk" && (c.nativeVlan !== this.cfg.nativeVlan || !sameVlans(c.allowed, this.cfg.allowed)))
         return "trunk VLAN mismatch";
-      if (this.cfg.mode !== "trunk" && c.accessVlan !== this.cfg.accessVlan) return "access VLAN mismatch";
+      if (this.cfg.mode !== "trunk" && (c.accessVlan !== this.cfg.accessVlan || c.voiceVlan !== this.cfg.voiceVlan))
+        return "access VLAN mismatch";
     }
     const remote = peerChannel(p);
     for (const m of this.members) {
@@ -143,19 +154,63 @@ export class ChannelPort extends Port {
     if (mode !== "on" && !(this.heard(p, remote) && remote.heard(peer, this))) return "waiting for partner";
   }
 
+  /** Keep negotiation distinct from the traffic actually carried across a bundle. */
+  diagnostics(): string[] {
+    if (!this.members.length) return ["no-members"];
+    const issues: string[] = [];
+    if (!this.active.length) issues.push("no-active-members");
+    else if (this.states.some(m => m.state === "s" || m.state === "D")) issues.push("degraded");
+    if (!this.adminUp) issues.push("logical-shutdown");
+    if (this.members.length === 1) issues.push("single-member");
+    const other = this.peer;
+    if (!(other instanceof ChannelPort)) return issues;
+    const mode = this.sw.opMode(this);
+    if (mode !== other.sw.opMode(other)) issues.push("mode-mismatch");
+    else if (mode === "trunk") {
+      if (this.cfg.nativeVlan !== other.cfg.nativeVlan) issues.push("native-vlan-mismatch");
+      if (!sameVlans(this.cfg.allowed, other.cfg.allowed)) issues.push("trunk-allowed-mismatch");
+    } else if (mode === "access" && this.cfg.accessVlan !== other.cfg.accessVlan) issues.push("access-vlan-mismatch");
+    return issues;
+  }
+
+  // Catalyst 2960 teaching profile. Rank the same wires at both ends, even when
+  // the ports are cross-numbered. A standby member still exchanges LACP frames.
+  private selectForwarders() {
+    const eligible = this.states.filter(m => m.state === "P");
+    if (eligible.length <= 8) return;
+    const remote = peerChannel(eligible[0].port)!.sw;
+    const compare = ((this.sw.cfg.lacpPriority ?? 32768) - (remote.cfg.lacpPriority ?? 32768)) ||
+      this.sw.ports[0].mac.localeCompare(remote.ports[0].mac) || this.sw.id.localeCompare(remote.id);
+    const selector = compare < 0 ? this.sw : remote;
+    const key = (m: ChannelMember) => {
+      const p = selector === this.sw ? m.port : m.port.peer!;
+      return (selector.portCfg(p).lacpPriority ?? 32768) * 1024 + selector.portNumber(p);
+    };
+    eligible.sort((a, b) => key(a) - key(b));
+    for (let i = 8; i < eligible.length; i++) {
+      const member = eligible[i];
+      if (this.protocol === "LACP" && i < 16) member.state = "H";
+      else {
+        member.state = "s";
+        member.reason = "member limit exceeded";
+      }
+    }
+  }
+
   /** Re-evaluate only on physical changes, negotiation, configuration and timers. */
   refresh(): boolean {
     const modes = new Set(this.members.map((p) => this.sw.portCfg(p).channelMode));
-    this.protocol = modes.size === 1 && !modes.has(undefined) ? protocol([...modes][0]!) : "mixed";
+    this.protocol = !modes.size || modes.has(undefined) ? "unknown" : modes.size === 1 ? protocol([...modes][0]!) : "mixed";
     this.adminUp = !this.cfg.shutdown && !this.cfg.errDisabled;
     this.description = this.cfg.description;
     this.mtu = this.sw.cfg.mtu ?? 1500;
     for (const p of this.learned.keys()) if (!this.adminUp || !p.isUp || !this.members.includes(p)) this.learned.delete(p);
     this.states = this.members.map((port) => {
-      if (!port.isUp) return { port, state: "D" };
+      if (!port.isUp) return { port, state: "D", reason: downReason(port) };
       const reason = this.issue(port);
       return reason ? { port, state: "s", reason } : { port, state: "P" };
     });
+    this.selectForwarders();
     const ready = this.states.filter((m) => m.state === "P").map((m) => m.port);
     const changed = ready.length !== this.active.length || ready.some((p, i) => p !== this.active[i]);
     this.active = ready;

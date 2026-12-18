@@ -84,6 +84,7 @@ export interface DhcpMessage {
   yourIp?: string;
   serverIp?: string;
   requestedIp?: string;
+  clientIp?: string; // ciaddr during renewal or rebinding
   mask?: string;
   router?: string;
   dns?: string;
@@ -129,6 +130,7 @@ export interface OspfPacket {
   area: number;
   /** hello */
   neighbors?: string[];
+  networkMask?: string;
   helloInterval?: number;
   deadInterval?: number;
   /** lsu: a full router LSA, flooded */
@@ -149,7 +151,7 @@ export interface OspfLsa {
   seq: number;
   area: number;
   /** stub networks and point-to-point/transit links. */
-  links: { network: string; mask: string; cost: number; neighbor?: string }[];
+  links: { network: string; mask: string; cost: number; neighbor?: string; localIp?: string; area?: number }[];
 }
 
 export interface Bpdu {

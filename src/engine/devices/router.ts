@@ -10,9 +10,9 @@ import type { EthernetFrame, Ipv4Packet } from "../packets";
 import { DhcpServer, relayDhcp, relayDhcpReply, type DhcpPool } from "../services";
 import { AclEngine, type AclConfig } from "./acl";
 import { IosDevice, LLDP_MAC, defaultIos, type IosCommon } from "./ios";
-import { RoutingProcesses, defaultRouting, type RoutingConfig } from "./routing";
+import { RoutingProcesses, defaultRouting, type RoutingConfig, type OspfInterfaceSettings } from "./routing";
 
-export interface RouterIfConfig {
+export interface RouterIfConfig extends OspfInterfaceSettings {
   ip?: string;
   mask?: string;
   shutdown: boolean;
@@ -21,8 +21,6 @@ export interface RouterIfConfig {
   aclIn?: string;
   aclOut?: string;
   nat?: "inside" | "outside";
-  ospfCost?: number;
-  bandwidth?: number; // kbps
   clockRate?: number;
   encapsulation?: "hdlc" | "ppp";
   /** Subinterfaces: dot1Q VLAN and whether it is the native VLAN. */
@@ -43,6 +41,8 @@ export interface NatConfig {
 }
 
 export interface RouterConfig extends DeviceConfig {
+  /** Original FastEthernet ports mapped to the virtual Gigabit chassis. */
+  fastEthernetPorts?: string[];
   hostname: string;
   ios: IosCommon;
   interfaces: Record<string, RouterIfConfig>;
@@ -130,6 +130,7 @@ export class Router extends IosDevice {
     this.stack = new IpStack(this, true, () => this.l3Interfaces());
     this.stack.dropOnArpMiss = true;
     this.routing = new RoutingProcesses(this, this.stack, () => this.cfg.routing);
+    this.routing.ospfSettings = (n) => this.cfg.interfaces[n];
     this.routing.speedOf = (n) => this.ifSpeed(n);
     this.dhcpServer = new DhcpServer(this.stack);
     this.standby = new Standby(this.stack, () => this.cfg.standby ?? {});
@@ -207,7 +208,7 @@ export class Router extends IosDevice {
     const c = this.cfg.interfaces[name];
     if (c?.bandwidth) return c.bandwidth / 1000;
     if (/^loopback/i.test(name)) return 8000;
-    return this.parentPort(name)?.speed ?? 100;
+    return this.parentPort(name)?.oper.speed ?? 100;
   }
 
   override portPhysicallyUp(p: Port) {
@@ -292,6 +293,7 @@ export class Router extends IosDevice {
     this.hostname = this.cfg.hostname;
     for (const p of this.ports) {
       if (p.media === "console") continue;
+      if (p.name.startsWith("GigabitEthernet") && this.cfg.fastEthernetPorts?.includes(p.name)) p.speed = 100;
       const c = this.ifCfg(p.name);
       p.adminUp = !c.shutdown;
       p.description = c.description;
@@ -531,7 +533,7 @@ export class Router extends IosDevice {
 
   factoryReset() {
     const macs = new Map(this.ports.map((p) => [p.name, p.mac]));
-    this.cfg = this.defaultConfig();
+    this.cfg = { ...this.defaultConfig(), fastEthernetPorts: this.cfg.fastEthernetPorts };
     this.ios = defaultIos();
     this.hostname = "Router";
     this.cfg.hostname = "Router";

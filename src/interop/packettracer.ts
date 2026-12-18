@@ -5,7 +5,7 @@
 import { Network, type CableType, type Device, type DeviceKind } from "../engine/network";
 import { createDevice, serializeProject, type ProjectFile } from "../engine/project";
 import { ImportBoundary } from "../engine/devices/boundary";
-import { isValidIp, isValidMask } from "../engine/addr";
+import { broadcastOf, inNetwork, isValidIp, isValidMac, isValidMask, networkOf, normalizeMac, reserveMac } from "../engine/addr";
 import { Router } from "../engine/devices/router";
 import { Switch } from "../engine/devices/switch";
 import { Host } from "../engine/devices/host";
@@ -22,12 +22,16 @@ export interface ImportReport {
   skippedDevices: string[];
   skippedLinks: string[];
   unsupportedCommands: { device: string; command: string }[];
+  /** Physical PT port names, keyed by device ID and the mapped port name. */
+  physicalPorts?: Record<string, Record<string, string>>;
+  /** Ambiguous client flags. Local option values must not be copied into the public report. */
+  dhcpCandidates: { device: string; evidence?: { gateway: string; dns: string } }[];
   notes: string[];
 }
 
 export interface ImportOptions {
   /** Explicit sensitivity run only. A saved client entry may conflict with the NIC flag. */
-  tryAmbiguousDhcp?: boolean;
+  tryAmbiguousDhcp?: boolean | "restore";
 }
 
 interface PtDevice {
@@ -297,13 +301,40 @@ function applyIos(dev: IosDevice, cfg: string[], map: Map<string, string>, repor
 
 // ------------------------------------------------------------------ import
 
+// Evaluate after matching links and reading *all* pools, including those stored
+// after the host. A stale client map alone must never override a static address.
+function recoverClients(net: Network, candidates: { host: Host; entry: PtDevice; port: XNode }[], report: ImportReport, mode: ImportOptions["tryAmbiguousDhcp"]) {
+  if (!candidates.length) return;
+  const pools = [...net.devices.values()].flatMap((d) =>
+    (d instanceof Host || d instanceof Router || d instanceof Switch) && d.powered && d.dhcpServer?.enabled
+      ? d.dhcpServer.pools : []);
+  const usable = (ip: string) => isValidIp(ip) && !/^(?:0\.|127\.|169\.254\.|22[4-9]\.|23\d\.|24\d\.|25\d\.)/.test(ip);
+  for (const { host, entry, port } of candidates) {
+    if (!host.nic.link) continue;
+    const gateway = textAt(entry.engine, "GATEWAY"), dns = textAt(entry.engine, "DNS_CLIENT/SERVER_IP");
+    const portGateway = textAt(port, "PORT_GATEWAY");
+    const matches = usable(gateway) && usable(dns) && (!portGateway || portGateway === gateway) && textAt(port, "PORT_DNS") === dns
+      && pools.some(p => p.defaultRouter === gateway && p.dns === dns && isValidIp(p.network) && isValidMask(p.mask)
+        && inNetwork(gateway, p.network, p.mask) && gateway !== networkOf(p.network, p.mask) && gateway !== broadcastOf(p.network, p.mask));
+    report.dhcpCandidates.push({ device: host.id, evidence: matches ? { gateway, dns } : undefined });
+    if (mode === true || (mode === "restore" && matches)) {
+      report.notes.push(host.id + ": assumption: retry DHCP on conflicting client record." + (matches ? " Saved gateway and DNS match pool options." : ""));
+      host.ipConfig = { mode: "dhcp", ip: "", mask: "", gateway: "", dns: "" };
+      host.applyConfig();
+    } else {
+      report.notes.push(host.id + ": DHCP client record conflicts with port flag. No lease assumed.");
+    }
+  }
+}
+
 /** Converts Packet Tracer XML into an OpenPacketLab project. */
 export function convertPacketTracerXml(xml: string, name = "Imported lab", options: ImportOptions = {}): { project: ProjectFile; report: ImportReport } {
   const root = parseXml(xml);
   const pt = child(root, "PACKETTRACER5") ?? root.children[0];
   const network = child(pt, "NETWORK");
   if (!network) throw new Error("The file has no network in it.");
-  const report: ImportReport = { sourceVersion: textAt(pt, "VERSION"), devices: 0, links: 0, configLines: 0, skippedDevices: [], skippedLinks: [], unsupportedCommands: [], notes: [] };
+  const report: ImportReport = { sourceVersion: textAt(pt, "VERSION"), devices: 0, links: 0, configLines: 0, skippedDevices: [], skippedLinks: [], unsupportedCommands: [], dhcpCandidates: [], notes: [] };
+  const candidates: { host: Host; entry: PtDevice; port: XNode }[] = [];
   const ptDevices = readDevices(network);
   const ptLinks = readLinks(network);
   const net = new Network();
@@ -346,6 +377,24 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
       return m ? [m[1]] : [];
     })]);
     const map = portMap(dev, ifNames, serialSlots);
+    if (dev instanceof Switch || dev instanceof Router) {
+      const source: Record<string, string> = {};
+      const ambiguous = new Set<string>();
+      for (const [original, target] of map) {
+        if (target in source) ambiguous.add(target);
+        source[target] = original;
+      }
+      for (const key of ambiguous) delete source[key];
+      // Port names in the small virtual chassis may be Gigabit aliases.
+      // Preserve the actual source speed for negotiation and OSPF costing;
+      // configuring "bandwidth" or forcing duplex here would change the lab.
+      const fast = Object.keys(source).filter(n => n.startsWith("GigabitEthernet") && /^FastEthernet\d/.test(source[n]));
+      if (fast.length) {
+        dev.cfg.fastEthernetPorts = fast;
+        dev.applyConfig();
+      }
+      (report.physicalPorts ??= {})[id] = source;
+    }
     byRef.set(d.ref || String(d.index), { pt: d, dev, map });
     if (d.ref) byRef.set(String(d.index), { pt: d, dev, map });
 
@@ -354,6 +403,21 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
       report.notes.push(id + ": wired topology only (" + d.type + "). Radio and firewall forwarding are unverified.");
     }
     if (dev instanceof Switch) {
+      // A mapped GigabitEthernet0/x uplink is not necessarily an SFP. Only
+      // override the simulator's fiber slots when the saved chassis inventory
+      // is unambiguous. Never infer a port medium from the cable attached to it.
+      if (dev.layer3) {
+        const gigabit = descendants(d.engine, "PORT").map(p => textAt(p, "TYPE"))
+          .filter(t => /GigabitEthernet$/i.test(t) && !/TenGigabitEthernet$/i.test(t));
+        const uplinks = [...map].filter(([original, target]) =>
+          /^GigabitEthernet0\/\d+$/.test(original) && target.startsWith("GigabitEthernet1/1/"));
+        if (uplinks.length && gigabit.length >= uplinks.length &&
+            gigabit.every(t => /^eCopperGigabitEthernet$/i.test(t)) &&
+            uplinks.every(([n]) => +n.split("/")[1] <= gigabit.length)) {
+          dev.cfg.copperUplinks = uplinks.map(([, n]) => n);
+          report.notes.push(id + ": preserved " + uplinks.length + " copper Gigabit uplink(s) from saved port types.");
+        }
+      }
       for (const v of kids(child(d.engine, "VLANS"), "VLAN")) {
         const vid = Number(v.attrs.number);
         if (Number.isInteger(vid) && vid > 0 && vid < 4095) dev.cfg.vlans[vid] ??= "VLAN" + String(vid).padStart(4, "0");
@@ -380,10 +444,22 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
       if (d.type.toLowerCase() === "ipphone" && linkPorts.includes("Switch")) map.set("Switch", dev.nic.name);
       const client = child(d.engine, "DHCP_CLIENT");
       const requests = client ? descendants(client, "PORT_DATA_ENTRY") : [];
-      const wired = descendants(d.engine, "PORT").filter(p => /Copper.*Ethernet/i.test(textAt(p, "TYPE")));
-      const ambiguous = !d.dhcp && !d.ip && wired.length === 1 && textAt(wired[0], "POWER") === "true"
+      const ports = descendants(d.engine, "PORT").filter(p => textAt(p, "TYPE"));
+      const wired = ports.filter(p => /Copper.*Ethernet/i.test(textAt(p, "TYPE")));
+      // A generated host identity can falsely trip an imported sticky secure
+      // port. Use only an explicit unicast MAC from a single wired NIC. Never
+      // copy the allow-list onto a client or substitute a radio adapter's MAC.
+      const address = wired.length === 1 ? textAt(wired[0], "MACADDRESS") : "";
+      if (isValidMac(address)) {
+        const mac = normalizeMac(address);
+        if (mac !== "00:00:00:00:00:00" && !(parseInt(mac.slice(0, 2), 16) & 1)) {
+          dev.nic.mac = mac;
+          reserveMac(mac);
+        }
+      }
+      const ambiguous = d.powered && !d.dhcp && !d.ip && !d.mask && ports.length === 1 && wired.length === 1 && textAt(wired[0], "POWER") === "true"
         && requests.length === 1 && textAt(requests[0], "PORT") === dev.nic.name && linkPorts.includes(dev.nic.name);
-      if (ambiguous) report.notes.push(id + (options.tryAmbiguousDhcp ? ": assumption: retry DHCP on conflicting client record." : ": DHCP client record conflicts with port flag. No lease assumed."));
+      if (ambiguous) candidates.push({ host: dev, entry: d, port: wired[0] });
       if (dev.services) {
         const server = descendants(d.engine, "DHCP_SERVER").filter(x => !!child(x, "POOLS"));
         dev.services.dhcp.enabled = server.length === 1 && /^(1|true)$/i.test(textAt(server[0], "ENABLED"));
@@ -395,7 +471,7 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
         dev.services.http.https = /^(1|true)$/i.test(textAt(d.engine, "HTTPS_SERVER/ENABLED"));
         dev.syncServices();
       }
-      dev.ipConfig = d.dhcp || (ambiguous && options.tryAmbiguousDhcp) ? { mode: "dhcp", ip: "", mask: "", gateway: "", dns: "" } : { mode: "static", ip: d.ip, mask: d.mask, gateway: d.gateway, dns: d.dns };
+      dev.ipConfig = d.dhcp ? { mode: "dhcp", ip: "", mask: "", gateway: "", dns: "" } : { mode: "static", ip: d.ip, mask: d.mask, gateway: d.gateway, dns: d.dns };
       dev.applyConfig();
     }
     report.devices++;
@@ -432,6 +508,7 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
   const renamed = [...byRef.values()].filter((v, i, all) => all.findIndex((x) => x.dev === v.dev) === i).filter((v) => [...v.map].some(([k, val]) => k !== val));
   if (renamed.length) report.notes.push(`Interfaces were renamed to match OpenPacketLab models on: ${renamed.map((r) => r.dev.hostname).join(", ")}.`);
 
+  recoverClients(net, candidates, report, options.tryAmbiguousDhcp);
   const project = serializeProject(net, { name, description: `Imported from Packet Tracer ${report.sourceVersion}`.trim() });
   return { project, report };
 }

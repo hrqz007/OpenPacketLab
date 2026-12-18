@@ -11,6 +11,7 @@ npm ci --ignore-scripts
 npm run teaching:build
 node scripts/teaching/report.mjs ./example.pkt
 node scripts/teaching/run.mjs ./example.pkt saved 17
+node scripts/teaching/run.mjs ./example.pkt restore 17
 node scripts/teaching/run.mjs ./example.pkt hypothesis 17
 node scripts/teaching/run.mjs ./example.pkt cold-arp 17
 ```
@@ -18,8 +19,17 @@ node scripts/teaching/run.mjs ./example.pkt cold-arp 17
 | 方式 | 用途 |
 |---|---|
 | saved | 按存档运行，默认不对未明确启用 DHCP 的终端强制取址 |
-| hypothesis | 仅对存档中有对应 DHCP 客户端、唯一有线接口已开启且已接线、地址为空但启用标记缺失或冲突的终端尝试取址 |
+| restore | 在独立副本中只尝试恢复 `inferredDhcp` 所列终端。原样结果仍需保留 |
+| hypothesis | 在独立副本中扩大到 `clientFlags` 中的全部冲突终端，含缺乏网关和 DNS 佐证的情况 |
 | cold-arp | 在独立副本中试验三层交换机解析下一跳 ARP 时丢弃待发包，比较每次 ICMP 的差异 |
+
+## DHCP 取址证据
+
+1. `imported.clientFlags` 要求设备已开机、唯一网卡为已开启并接线的有线接口、IPv4 地址和掩码均为空，且唯一 DHCP 客户端映射与接口一致，但没有明确的启用标记。静态地址、部分手工配置、多网卡和断线终端都不参与推断。
+2. `imported.inferredDhcp` 还要求主机与端口 DNS 一致、网关记录无冲突，且网关和 DNS 同时匹配已启用地址池，网关为池所在网段的可用地址。该筛选仅决定是否值得另做试验，不能证明学生已启用自动取址。恢复试验必须通过仿真报文获取新租约。
+3. `services.dhcp.inferredVerified` 核对客户端和服务端的有效租约、原存档网关与 DNS，排除观察到的地址冲突。`exchange` 记录当前客户端事务，`dora` 限于额外重试窗口。选择服务器及匹配所请求的地址参考 [RFC 2131 §4.3.2](https://www.rfc-editor.org/rfc/rfc2131.html#section-4.3.2)。中继发往远端的 Discover 和直接收到的 ACK 分开观察。
+4. `unbound` 表示本次有链路但没有租约，`incomplete` 包括断电、缺少链路、超出预算等情况。若已观测到的所有中继目的都能唯一对应启用的服务器，且到这些服务器的所有物理路径均经过未实现的设备，计入 `boundaryLimited` 和 `incomplete`。这无法断言真实防火墙丢包。请在原工程核对终端取址方式、`show ip dhcp binding`、中继接口及回程路由。
+5. 短租约支持 `lease 天 小时 分钟`。按 [RFC 2131 §4.4.5](https://www.rfc-editor.org/rfc/rfc2131.html#section-4.4.5) 的默认时间比例，在租期过半时尝试单播续租，未获响应则在 87.5% 时广播重绑定，过期后停止使用旧地址并重新发现。教学仿真采用固定计时，无随机抖动或服务器自定义 T1、T2。续租的交互可只含 Request 和 ACK。
 
 ## 智能体接口
 
@@ -59,9 +69,17 @@ async def run_lab(pkt: bytes):
 ## 运行模型与限制
 
 1. 恢复扩展串口、DCE 端、接口状态、VLAN、三层交换机 DHCP 池、服务器 DHCP 开关与地址范围。无线接入点、无线路由器和 ASA 仅保留有线边界。未自动创建无线连接、解释防火墙策略、仿真电源设备或实现 DHCP Snooping。HTTP 内容为模拟页面。
-2. OSPF 支持等价候选、路径上限及外部默认路由 E2。RIP 维护多下一跳与失效更新。候选过多时，入表路径可能与具体设备及其收敛次序不同。NAT 分别验证源地址改写、匹配的动态表项及返回结果。
+2. OSPF 支持接口和进程两种启用方式、邻接参数校验、等价路径分阶段统计及外部默认路由 E2。详见 [OSPF 观察与判读](ospf-teaching.md)。RIP 维护多下一跳与失效更新。NAT 分别验证源地址改写、匹配的动态表项及返回结果。
 3. HSRP 采用虚拟网络内的 UDP Hello，按版本、组、优先级、抢占和保持时间进行教学选举，支持虚拟 MAC、虚拟地址 ARP 与接口跟踪。未实现完整的二进制协议、认证和毫秒级计时。单机 Active 不足以证明冗余。参考 [Cisco HSRP 文档](https://www.cisco.com/c/en/us/td/docs/routers/ios-xe/network-services/network-services/m_fhp-hsrp-0.html)。
 4. 静态及动态聚合使用独立逻辑口。协商和负载选择采用教学简化，详见 [EtherChannel 说明](etherchannel-teaching.md)。部分交换机型号默认启用自动交叉，需要自动速率和双工，参考 [Catalyst 3560 接口指南](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst3560/software/release/15-0_2_se/configuration/guide/scg3560/swint.pdf#page=30)。
+
+## 网关冗余与聚合的交叉核查
+
+对 HSRP，先查 `standbyIssues`，再看同一广播域内各组的角色及收到的 Hello 数量。只有收到对应报文后才报告对端组号、版本、虚拟地址、计时器或接口地址冲突。冲突提示在报文保持时间后失效，累计冲突报文计数保留。计时器差异只作为复核线索。两个相互隔离的广播域可以合法地重复使用组号。
+
+同一组可以用多条 `standby 7 track` 跟踪不同接口。采用 [Cisco 路由器 HSRP 跟踪示例](https://www.cisco.com/c/en/us/support/docs/ip/hot-standby-router-protocol-hsrp/9234-hsrpguidetoc.html) 的累计规则，未指定的降低值按每口 10 计算。部分平台的默认行为有差异，建议明确填写降低值。可用 `tracking`、`configuredPriority` 和 `priority` 核对失效的上联以及实际参选优先级。接口在线也可能没有通往目的网段的路由，应同时检查备用网关的路由表。
+
+聚合接口的 `issues` 描述成员缺失、降级或两端接口模式及 VLAN 差异。注意区分未接线、挂起、LACP 热备和正常转发。源工程接口优先使用 `sourcePort` 和 `peerSourcePort`，没有明确映射时，仿真接口名需回到原工程核实。动态聚合采用教学规则，不能仅凭逻辑口开启就判定故障切换或业务可达。
 
 ## 检查与许可
 
@@ -70,3 +88,7 @@ async def run_lab(pkt: bytes):
 继承的 OpenPacketLab 文件遵循 Apache-2.0 与上游 NOTICE。探针与对应测试从网络问辩适配，见 [MIT 许可](../scripts/teaching/PROBES-LICENSE)。
 
 Copyright (c) 2026 包头师范学院-人工智能科研虚拟教研室、计算机网络课程教学团队
+
+## 网络问辩浏览器模块
+
+执行 npm run teaching:browser 生成 .teaching-build/opl.js，输出 runTeachingLab(xml, profile)。仅在可终止的浏览器工作线程内调用，宿主先校验工程及数量上限。saved 和 restore 两次都新建网络并重置种子，完成后恢复随机函数。返回值含私有地址，不可原样存储或提交给 AI。网络问辩会在本机转换代号、限制样本数量再校验字段，失败时保留静态材料。模块不需要服务器传输工程或启动官方软件。

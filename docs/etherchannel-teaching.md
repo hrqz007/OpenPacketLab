@@ -42,6 +42,19 @@ ports.
   frames over each virtual link. A handshake must succeed in both directions.
   The model uses a two-second polling period and checks a three-period
   timeout at each poll. Timers run in simulated time.
+- This teaching profile uses up to eight forwarding members. A ninth
+  compatible LACP member can remain in hot standby (H). Up to eight standby
+  members can take the place of a failed forwarding member. Both ends rank
+  the same wires using the lower `lacp system-priority`, the teaching
+  chassis MAC, `lacp port-priority` on the selected switch, then physical
+  port number. A generated chassis MAC may produce a different tie-break
+  from a real switch. The profile follows the [Catalyst 2960 EtherChannel
+  guide](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst2960/software/release/15-2_3_e/consolidated_guide/b_1523e_2960p_2960c_cg/m_1522e_layer2_etherchanl_2960_2960s_cg.html).
+- Port-channel status, membership and traffic compatibility are separate
+  observations. A trunk can have two forwarding members while its peers
+  allow different VLANs. Inspect the affected VLAN and test that path.
+  An empty logical interface may simply be unused. In particular, no
+  members does not imply mixed protocols.
 - Members must reach one partner switch and one partner group. The model
   checks configured modes, local consistency, speed and full duplex. It
   suspends incompatible members conservatively. Mixed speeds or partners can
@@ -56,6 +69,13 @@ ports.
   device setting `cfg.autoMdix` and copper switch interface commands
   `mdix auto` and `no mdix auto` can override them. Either enabled end can
   adapt the simulated copper pair.
+- For an imported chassis, saved Gigabit Ethernet port types can establish
+  that a simulated SFP slot represents a copper port. The importer keeps
+  the cable unchanged. The report includes unambiguous source port names
+  and peer interfaces to look up in the original project. Hosts with a
+  single wired interface use its saved unicast MAC in the virtual lab,
+  preserving sticky port security. Neither the MAC nor the source file
+  belongs in the public simulation report.
 
 ## Limits and regression tests
 

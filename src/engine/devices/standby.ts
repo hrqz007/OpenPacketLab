@@ -8,14 +8,24 @@ import type { IpStack, L3If } from "../ipstack";
 import { nextUid } from "../packets";
 
 export type StandbyRole = "Init" | "Listen" | "Standby" | "Active";
+interface Track { iface: string; decrement: number }
 export interface Group {
   ip?: string;
   priority?: number;
   preempt?: boolean;
   hello?: number;
   hold?: number;
-  track?: { iface: string; decrement: number };
+  track?: Track; // Legacy projects supported only one interface.
+  tracks?: Track[];
   unsupported?: boolean;
+}
+const tracking = (g: Group) => g.tracks ?? (g.track ? [g.track] : []);
+
+export function setTrack(g: Group, iface: string, decrement?: number) {
+  const entries = tracking(g).filter(t => t.iface !== iface);
+  if (decrement !== undefined) entries.push({ iface, decrement });
+  delete g.track;
+  g.tracks = entries;
 }
 export type StandbyConfig = Record<string, { version: 1 | 2; groups: Record<number, Group> }>;
 interface Peer {
@@ -36,6 +46,7 @@ interface State {
   active?: string;
   standby?: string;
   peers: Map<string, Peer>;
+  warnings: Map<string, number>;
   ready: number;
   next: number;
   received: number;
@@ -60,15 +71,15 @@ export class Standby {
     stack.hooks.virtualFrame = (i, mac) => this.accepts(i, mac);
     stack.udp.set(1985, (pkt, udp, iface) => {
       if (udp.srcPort !== 1985 || udp.data.kind !== "raw" || udp.data.text.length > 300) return;
-      const [type, version, id, vip, priority, role, hold] = udp.data.text.split(" ");
-      const s = this.states.get(iface.name + "/" + id);
+      const [type, version, id, vip, priority, role, hold, hello, senderMac] = udp.data.text.split(" ");
       if (
-        !s ||
         type !== "HSRP" ||
-        s.ip === pkt.src ||
+        (version !== "1" && version !== "2") ||
+        !/^\d{1,4}$/.test(id) ||
+        !isValidIp(vip) ||
         pkt.dst !== multicast(+version) ||
-        !iface.mask ||
-        !inNetwork(pkt.src, s.ip, iface.mask) ||
+        !iface.mask || !iface.ip ||
+        !inNetwork(pkt.src, iface.ip, iface.mask) ||
         !["Active", "Standby", "Listen"].includes(role) ||
         !Number.isInteger(+hold) ||
         +hold < 1 ||
@@ -78,12 +89,29 @@ export class Standby {
         +priority > 255
       )
         return;
-      if (s.version !== +version || s.vip !== vip) {
-        s.mismatches++;
-        return;
+      const expires = this.now + 1000 * +hold;
+      for (const s of this.states.values()) {
+        if (s.name !== iface.name || (s.group !== +id && s.vip !== vip)) continue;
+        // Only diagnose a duplicate address with evidence of another sender,
+        // never from a local Hello reflected through a switching loop.
+        if (pkt.src === s.ip && (!senderMac || senderMac === iface.mac)) continue;
+        const mismatch = s.group !== +id ? "group-mismatch"
+          : s.version !== +version ? "version-mismatch"
+          : s.vip !== vip ? "vip-mismatch"
+          : pkt.src === s.ip ? "duplicate-interface-address" : "";
+        if (mismatch) {
+          s.mismatches++;
+          s.warnings.set(mismatch, expires);
+          continue;
+        }
+        const g = this.config()[s.name]?.groups[s.group];
+        // Record a timer difference for inspection. It does not by itself
+        // disqualify the sender. Peer lifetime comes from the received Hello.
+        if (g && (+hold !== (g.hold ?? 10) || (hello && +hello !== (g.hello ?? 3))))
+          s.warnings.set("timer-mismatch", expires);
+        s.received++;
+        s.peers.set(pkt.src, { ip: pkt.src, priority: +priority, role: role as StandbyRole, expires });
       }
-      s.received++;
-      s.peers.set(pkt.src, { ip: pkt.src, priority: +priority, role: role as StandbyRole, expires: this.now + 1000 * +hold });
     });
   }
 
@@ -116,6 +144,7 @@ export class Standby {
     for (const [name, c] of Object.entries(this.config())) {
       const i = this.stack.ifByName(name);
       for (const [id, g] of Object.entries(c.groups)) {
+        const state = this.states.get(name + "/" + id);
         const issue = g.unsupported
           ? "unsupported-option"
           : !g.ip
@@ -128,23 +157,30 @@ export class Standby {
                   ? "vip-equals-local"
                   : !this.validAddress(g.ip, i.ip, i.mask)
                     ? "invalid-vip-subnet"
-                    : g.track && this.tracked(g.track.iface) === undefined
+                    : tracking(g).some(t => this.tracked(t.iface) === undefined)
                       ? "unresolved-track"
                       : !i.isUp()
                         ? "interface-down"
-                        : !this.states.get(name + "/" + id)?.peers.size
+                        : !state || ![...state.peers.values()].some(p => p.expires > this.now)
                           ? "no-live-peer"
                           : "";
         if (issue) issues.push({ name, group: +id, issue });
+        if (state) for (const [kind, until] of state.warnings)
+          if (until > this.now) issues.push({ name, group: +id, issue: kind });
       }
     }
     return issues;
   }
   rows() {
-    return [...this.states.values()].map(({ peers, ready, next, ...r }) => ({
-      ...r,
-      peers: [...peers.values()].filter((p) => p.expires > this.now).length,
-    }));
+    return [...this.states.values()].map(({ peers, warnings, ready, next, ...r }) => {
+      const g = this.config()[r.name]?.groups[r.group];
+      return {
+        ...r,
+        configuredPriority: g?.priority ?? 100,
+        tracking: g ? tracking(g).map(t => ({ ...t, up: this.tracked(t.iface) })) : [],
+        peers: [...peers.values()].filter((p) => p.expires > this.now).length,
+      };
+    });
   }
   activeMac(iface: L3If, ip: string) {
     for (const s of this.states.values())
@@ -168,7 +204,7 @@ export class Standby {
           g.ip === i.ip ||
           !this.validAddress(g.ip, i.ip, i.mask) ||
           g.unsupported ||
-          (g.track && this.tracked(g.track.iface) === undefined) ||
+          tracking(g).some(t => this.tracked(t.iface) === undefined) ||
           +id > (c.version === 1 ? 255 : 4095)
         )
           continue;
@@ -188,6 +224,7 @@ export class Standby {
             preempt: false,
             priority: 100,
             peers: new Map(),
+            warnings: new Map(),
             ready: now + hold * 1000,
             next: now,
             received: 0,
@@ -197,10 +234,8 @@ export class Standby {
         }
         const old = s.role,
           prior = s.priority;
-        s.priority = Math.max(
-          0,
-          (g.priority ?? 100) - (g.track && this.tracked(g.track.iface) === false ? g.track.decrement : 0),
-        );
+        const loss = tracking(g).reduce((n, t) => n + (this.tracked(t.iface) === false ? t.decrement : 0), 0);
+        s.priority = Math.max(0, (g.priority ?? 100) - loss);
         s.preempt = !!g.preempt;
         for (const [ip, p] of s.peers) if (p.expires <= now) s.peers.delete(ip);
         const self: Peer = { ip: s.ip, role: old, priority: s.priority, expires: Infinity };
@@ -236,7 +271,7 @@ export class Standby {
             multicast(c.version),
             1985,
             1985,
-            { kind: "raw", text: ["HSRP", c.version, id, g.ip, s.priority, s.role, hold].join(" ") },
+            { kind: "raw", text: ["HSRP", c.version, id, g.ip, s.priority, s.role, hold, hello, i.mac].join(" ") },
             { iface: i, src: i.ip, ttl: 1 },
           );
         }
@@ -256,7 +291,7 @@ export function standbyLines(cfg: StandbyConfig | undefined, name: string) {
     if (g.priority !== undefined) lines.push(prefix + "priority " + g.priority);
     if (g.preempt) lines.push(prefix + "preempt");
     if (g.hello) lines.push(prefix + "timers " + g.hello + " " + g.hold);
-    if (g.track) lines.push(prefix + "track " + g.track.iface + " " + g.track.decrement);
+    for (const t of tracking(g)) lines.push(prefix + "track " + t.iface + " " + t.decrement);
     if (g.unsupported) lines.push(" ! Unsupported standby option; group disabled in simulation");
   }
   return lines;

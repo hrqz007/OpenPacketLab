@@ -20,6 +20,7 @@ function table(headers, rows) {
 }
 const profiles = {
   saved: "按存档仿真",
+  restore: "按网关和 DNS 线索单独恢复 DHCP",
   hypothesis: "试验有冲突的 DHCP 客户端记录",
   "cold-arp": "试验三层交换机解析 ARP 时丢弃首包",
 };
@@ -33,7 +34,45 @@ const issues = {
   "version-group": "组号与版本不符",
   "invalid-vip-subnet": "虚拟地址无效或不在本子网",
   "unresolved-track": "跟踪接口无法匹配",
+  "version-mismatch": "同组 Hello 的版本不同",
+  "vip-mismatch": "同组 Hello 的虚拟地址不同",
+  "group-mismatch": "相同虚拟地址使用了不同组号",
+  "duplicate-interface-address": "不同发送端使用相同的接口地址",
+  "timer-mismatch": "Hello 或保持时间不同，需核对",
+  "no-members": "未导入成员口",
+  "no-active-members": "没有转发成员",
+  "single-member": "仅配置一个成员",
+  "logical-shutdown": "逻辑口已关闭",
+  "degraded": "部分成员未入组",
+  "mode-mismatch": "两端工作模式不同",
+  "native-vlan-mismatch": "两端本征 VLAN 不同",
+  "trunk-allowed-mismatch": "两端允许的 VLAN 范围不同",
+  "access-vlan-mismatch": "两端接入 VLAN 不同",
+  "not connected": "未接线",
+  "device powered off": "设备断电",
+  "physical port disabled": "物理口关闭",
+  "incompatible media or cabling": "介质或接线不兼容",
+  "speed mismatch": "速率不匹配",
+  "physical port unavailable": "物理口不可用",
+  "missing partner": "未找到对端聚合组",
+  "logical interface disabled": "逻辑口关闭",
+  "channel mode unknown": "协商模式不明",
+  "mixed protocols": "组内协议或模式不统一",
+  "requires full duplex": "需全双工",
+  "routed member mismatch": "成员口三层设置不一致",
+  "switchport mode mismatch": "成员交换模式不一致",
+  "trunk VLAN mismatch": "成员中继 VLAN 设置不一致",
+  "access VLAN mismatch": "成员接入 VLAN 设置不一致",
+  "mixed speeds": "组内成员速率不一致",
+  "multiple partners or partner groups": "连向不同设备或聚合组",
+  "incompatible negotiation modes": "两端协商模式不兼容",
+  "waiting for partner": "等待对端协商",
+  "member limit exceeded": "超过成员上限",
 };
+function issueLabel(code) {
+  if (code?.startsWith("peer: ")) return "对端" + issueLabel(code.slice(6));
+  return issues[code] ?? code;
+}
 const yn = (v) => (v ? "有" : "未观察到");
 function page(x) {
   const s = x.source,
@@ -112,6 +151,27 @@ function page(x) {
         ),
       ) +
       "</details>";
+  if (x.ospf?.length) {
+    const reasons = {
+      area: "区域不一致", mask: "广播网掩码不同", subnet: "收发接口不在同一子网",
+      timers: "Hello 或失效时间不同", duplicateRouterId: "Router ID 重复",
+    };
+    h += "<h3>OSPF 邻接与等价路径</h3>" +
+      table(["设备", "匹配接口", "被动接口", "FULL 邻接", "不同对端 ID", "等价路径上限", "不匹配的对端接口"],
+        x.ospf.map(d => [d.device, d.matchingInterfaces, d.passiveInterfaces, d.full, d.distinctPeers,
+          d.limit + (d.limitSource === "configured" ? "（已配置）" : "（教学默认）"),
+          Object.values(d.rejections).reduce((sum, n) => sum + n, 0)]));
+    const bad = x.ospf.flatMap(d => d.rejectedPeers.map(p => [d.device, p.sourcePort ?? p.iface, p.peerDevice,
+      p.peerSourcePort ?? p.peerIface, reasons[p.reason]]));
+    if (bad.length) h += "<p>以下接口收到不匹配的 Hello。请核对两端配置，每台最多列出 16 条。</p>" +
+      table(["接收方", "本端接口", "发送方", "对端接口", "需复核"], bad);
+    const groups = x.ospf.flatMap(d => d.groups.map(g => [d.device, g.destination, g.metric,
+      g.candidates, g.selected, g.installed]));
+    if (groups.length) h += "<p>等价下一跳先受进程上限限制，再与静态路由等竞争入表。多个 VLAN 可能指向同一台设备，路径数不能直接当作独立冗余链路数。</p>" +
+      table(["设备", "目的网段", "度量值", "等价候选", "进程选中", "路由表安装"], groups);
+    if (i.rejected.ospf || x.ospf.some(d => d.areas > 1))
+      h += "<aside>检测到跨区域配置或未支持的 OSPF 命令，请回到原工程核对路由表和邻接。</aside>";
+  }
   const svc = x.services;
   h += "<h2>03　DHCP 自动取址</h2>";
   if (i.clientFlags.length)
@@ -119,7 +179,8 @@ function page(x) {
       "<aside>自动取址标记与客户端记录有冲突的终端有 " +
       escape(i.clientFlags.join("、")) +
       "。" +
-      (x.profile === "hypothesis" ? "已在独立副本尝试取址，不能当作原存档成功。" : "仅凭 IP 为空不能认定已开启 DHCP。") +
+      (x.profile === "restore" ? "已单独尝试恢复与地址池网关和 DNS 同时吻合的终端，结果仅供核验。"
+        : x.profile === "hypothesis" ? "已在独立副本尝试取址，不能当作原存档成功。" : "本次未更改这些终端的取址方式。") +
       "</aside>";
   if (!svc || svc.limited) h += "<aside>部分服务探针未完成，结果有限。</aside>";
   if (svc) {
@@ -129,15 +190,21 @@ function page(x) {
       d.verified +
       " 条与服务端相符的租约，共检查 " +
       d.clients +
-      " 个启用取址的终端。以下最多列出 16 条，重试记录为空可能已有租约。</p>";
+      " 个启用取址的终端，其中 " + d.incomplete + " 个条件不足。以下最多列出 16 条。</p>";
+    if (d.inferred) h += "<p>根据配置推断并尝试恢复的 " + d.inferred + " 个终端中，" +
+      d.inferredVerified + " 个同时满足租约两端相符、网关和 DNS 与原记录一致，且未观察到地址冲突。</p>";
+    if (d.boundaryLimited) h += "<aside>有 " + d.boundaryLimited +
+      " 个终端的中继报文指向的服务器与终端之间隔着未仿真的设备。请在原工程检查中继、路由和访问策略。</aside>";
     h += table(
-      ["终端", "服务端", "地址", "状态", "重试窗口报文"],
+      ["终端", "取址依据", "服务端", "地址", "状态", "最近一次客户端交互"],
       d.probes.map((p) => [
         p.device,
+        p.inferred ? "网关与 DNS" : i.clientFlags.includes(p.device) ? "试验假设" : "存档启用",
         p.server,
         p.ip,
-        { verified: "两端相符", bound: "仅终端租约", unbound: "未取得租约", incomplete: "条件不足" }[p.status],
-        p.dora.join(" → ") || "—",
+        p.conflict ? "地址冲突" : p.optionsMatch === false ? "返回选项与存档不符" : p.boundaryLimited ? "中继路径受限" :
+          { verified: "两端相符", bound: "仅终端租约", unbound: "未取得租约", incomplete: "条件不足" }[p.status],
+        p.exchange.join(" → ") || "—",
       ]),
     );
     h +=
@@ -161,26 +228,34 @@ function page(x) {
   if (x.standbyIssues.length)
     h += table(
       ["设备", "接口", "组", "需复核"],
-      x.standbyIssues.map((q) => [q.device, q.name, q.group, issues[q.issue] ?? q.issue]),
+      x.standbyIssues.map((q) => [q.device, q.sourcePort ?? q.name, q.group, issueLabel(q.issue)]),
     );
   h += table(
     ["设备", "接口", "组", "虚拟地址", "角色", "有效优先级", "对端", "Hello 数", "冲突报文"],
-    x.hsrp.map((q) => [q.device, q.name, q.group, q.vip, q.role, q.priority, q.peers, q.received, q.mismatches]),
+    x.hsrp.map((q) => [q.device, q.sourcePort ?? q.name, q.group, q.vip, q.role, q.priority, q.peers, q.received, q.mismatches]),
   );
+  const tracked = x.hsrp.flatMap(q => q.tracking.map(t =>
+    [q.device, q.sourcePort ?? q.name, q.group, t.sourcePort ?? t.iface, t.up ? "开启" : "不可用", t.decrement, q.configuredPriority, q.priority]));
+  if (tracked.length) h += table(["设备", "接口", "组", "跟踪接口", "状态", "降低值", "配置优先级", "有效优先级"], tracked);
   h +=
     "<h2>06　链路聚合</h2>" +
     table(
-      ["设备", "组", "模式", "类型", "逻辑口", "成员状态"],
+      ["设备", "组", "模式", "类型", "逻辑口", "成员状态", "需复核"],
       x.channels.map((c) => [
         c.device,
         c.group,
-        c.protocol === "-" ? "静态" : c.protocol,
+        c.protocol === "-" ? "静态" : c.protocol === "unknown" ? "未确定" : c.protocol,
         c.routed ? "三层" : "二层",
         c.up ? "开启" : "不可用",
-        c.members.map((m) => m.port + " (" + m.state + ")").join(" / "),
+        c.members.map((m) => (m.sourcePort ?? m.port) + " (" + m.state + ")").join(" / ") || "—",
+        c.issues.map(issueLabel).join("、") || "—",
       ]),
     );
-  h += "<p>P 表示已入组，s 表示挂起，D 表示不可用。动态协商采用教学模型。实际吞吐和故障恢复仍需测试。</p>";
+  h += "<p>P 表示已入组，H 表示 LACP 热备，s 表示挂起，D 表示不可用。成员入组与业务 VLAN 连通性分开核验。实际吞吐和故障恢复仍需测试。</p>";
+  const members = x.channels.flatMap(c => c.members.map(m =>
+    [c.device, c.group, m.sourcePort ?? m.port, m.mode, m.peer, m.peerSourcePort ?? m.peerPort, m.state, issueLabel(m.reason)]));
+  if (members.length) h += "<details><summary>两端物理接口与协商记录</summary>" +
+    table(["设备", "组", "本端接口", "模式", "对端", "对端接口", "状态", "未入组原因"], members) + "</details>";
   return h + "<footer>Copyright (c) 2026 包头师范学院-人工智能科研虚拟教研室、计算机网络课程教学团队</footer></body></html>";
 }
 try {
