@@ -1,7 +1,9 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // Router: routed Ethernet and serial interfaces, 802.1Q subinterfaces,
 // loopbacks, static and dynamic routing, DHCP server/relay, ACLs and NAT/PAT.
 
 import { isValidIp, isValidMask, macDotted, matchesWildcard, ipToInt, intToIp, type MAC } from "../addr";
+import { Standby, type StandbyConfig } from "./standby";
 import { IpStack, type L3If, type StaticRoute } from "../ipstack";
 import { Port, type DeviceConfig, type DeviceKind } from "../network";
 import type { EthernetFrame, Ipv4Packet } from "../packets";
@@ -46,6 +48,8 @@ export interface RouterConfig extends DeviceConfig {
   interfaces: Record<string, RouterIfConfig>;
   routes: StaticRoute[];
   routing: RoutingConfig;
+  standby?: StandbyConfig;
+  serviceDhcp?: boolean;
   dhcpPools: DhcpPool[];
   dhcpExcluded: { from: string; to: string }[];
   acls: AclConfig;
@@ -107,6 +111,7 @@ export class Router extends IosDevice {
   cfg: RouterConfig;
   stack: IpStack;
   routing: RoutingProcesses;
+  standby: Standby;
   dhcpServer: DhcpServer;
   acl: AclEngine;
   natTable: NatEntry[] = [];
@@ -127,6 +132,7 @@ export class Router extends IosDevice {
     this.routing = new RoutingProcesses(this, this.stack, () => this.cfg.routing);
     this.routing.speedOf = (n) => this.ifSpeed(n);
     this.dhcpServer = new DhcpServer(this.stack);
+    this.standby = new Standby(this.stack, () => this.cfg.standby ?? {});
     this.acl = new AclEngine(() => this.cfg.acls);
     this.stack.hooks.filter = (dir, iface, pkt) => {
       const c = this.cfg.interfaces[iface.name];
@@ -135,7 +141,7 @@ export class Router extends IosDevice {
     };
     this.stack.hooks.onBroadcast = (iface, pkt) => {
       const helpers = this.cfg.interfaces[iface.name]?.helpers ?? [];
-      if (helpers.length) relayDhcp(this.stack, iface, pkt, helpers);
+      if (this.cfg.serviceDhcp !== false && helpers.length) relayDhcp(this.stack, iface, pkt, helpers);
     };
     this.stack.hooks.onConflict = (ip, mac, iface) => this.log(`%IP-4-DUPADDR: Duplicate address ${ip} on ${iface.name}, sourced by ${macDotted(mac)}`);
     this.stack.hooks.answersArp = (iface, ip) => {
@@ -152,6 +158,16 @@ export class Router extends IosDevice {
       this.dhcpServer.handle(iface, pkt, udp.data);
     });
     this.applyConfig();
+  }
+
+  /** A PT chassis may carry additional serial cards. A slot is hardware,
+   * not an enabled interface: IOS state and DCE clocking still apply. */
+  addSerialPort(name: string): boolean {
+    if (!/^Serial\d{1,3}(?:\/\d{1,3}){1,2}$/.test(name) || this.port(name)) return false;
+    if (this.ports.filter((p) => p.media === "serial").length >= 16) return false;
+    this.ports.push(new Port(this, name, shortIfName(name), "serial", 1.544));
+    this.ifCfg(name);
+    return true;
   }
 
   defaultConfig(): RouterConfig {
@@ -287,6 +303,7 @@ export class Router extends IosDevice {
     for (const k of [...this.ifCache.keys()]) if (!(k in this.cfg.interfaces)) this.ifCache.delete(k);
     this.stack.forwarding = this.cfg.ipRouting;
     this.stack.staticRoutes = this.cfg.routes;
+    this.dhcpServer.enabled = this.cfg.serviceDhcp !== false;
     this.dhcpServer.pools = this.cfg.dhcpPools;
     this.dhcpServer.excluded = this.cfg.dhcpExcluded;
     this.routing.apply();
@@ -354,7 +371,10 @@ export class Router extends IosDevice {
     const { proto, dport } = this.l4(pkt);
     // Dynamic/PAT translations.
     for (const e of this.natTable) {
-      if (e.insideGlobal !== pkt.dst) continue;
+      if (e.static || e.insideGlobal !== pkt.dst) continue;
+      // Overload binds the external endpoint as well as the translated port.
+      if (e.insideGlobalPort !== undefined && (e.outside !== pkt.src ||
+          (proto !== "icmp" && e.outsidePort !== this.l4(pkt).port))) continue;
       if (e.insideGlobalPort !== undefined && (e.proto !== proto || e.insideGlobalPort !== dport)) continue;
       e.time = this.net?.time ?? 0;
       return this.rewrite(pkt, "dst", e.insideLocal, e.insideGlobalPort !== undefined ? e.insideLocalPort : undefined);
@@ -387,7 +407,8 @@ export class Router extends IosDevice {
     for (const e of this.natTable) {
       if (e.static || e.insideLocal !== pkt.src) continue;
       if (e.insideLocalPort !== undefined) {
-        if (e.proto !== proto || e.insideLocalPort !== port) continue;
+        if (e.proto !== proto || e.insideLocalPort !== port || e.outside !== pkt.dst ||
+            (proto !== "icmp" && e.outsidePort !== this.l4(pkt).dport)) continue;
         e.time = now;
         return this.rewrite(pkt, "src", e.insideGlobal, e.insideGlobalPort);
       }
@@ -397,14 +418,20 @@ export class Router extends IosDevice {
     for (const r of this.cfg.nat.rules) {
       if (!this.acl.matches(r.acl, pkt)) continue;
       let global: string | undefined;
-      if (r.iface) global = this.stack.ifByName(r.iface)?.ip;
+      if (r.iface) {
+        const selected = this.stack.ifByName(r.iface);
+        if (!selected?.isUp()) return null;
+        global = selected.ip;
+      }
       else if (r.pool) global = this.allocPoolAddress(r.pool, r.overload);
-      if (!global) return null;
+      if (!global || this.cfg.nat.statics.some(s => !s.proto && s.global === global)) return null;
       if (r.overload && port !== undefined) {
         const gport = this.allocNatPort(global, proto, port);
+        if (gport === undefined) return null;
         this.natTable.push({ proto, insideLocal: pkt.src, insideLocalPort: port, insideGlobal: global, insideGlobalPort: gport, outside: pkt.dst, outsidePort: this.l4(pkt).dport, static: false, time: now });
         return this.rewrite(pkt, "src", global, gport);
       }
+      if (this.natTable.some(e => e.insideGlobal === global)) return null;
       this.natTable.push({ proto: "any", insideLocal: pkt.src, insideGlobal: global, outside: pkt.dst, static: false, time: now });
       return this.rewrite(pkt, "src", global);
     }
@@ -415,14 +442,15 @@ export class Router extends IosDevice {
     if (!this.natTable.some((x) => x.static && x.insideLocal === e.insideLocal)) this.natTable.push(e);
   }
 
-  private allocNatPort(global: string, proto: string, wanted: number): number {
-    const used = (p: number) => this.natTable.some((e) => e.insideGlobal === global && e.proto === proto && e.insideGlobalPort === p);
+  private allocNatPort(global: string, proto: string, wanted: number): number | undefined {
+    const used = (p: number) => this.cfg.nat.statics.some(s => s.global === global && s.proto === proto && s.globalPort === p)
+      || this.natTable.some(e => e.insideGlobal === global && e.proto === proto && e.insideGlobalPort === p);
     if (!used(wanted)) return wanted;
     for (let i = 0; i < 64000; i++) {
       this.natPortNext = this.natPortNext >= 65000 ? 1024 : this.natPortNext + 1;
       if (!used(this.natPortNext)) return this.natPortNext;
     }
-    return wanted;
+    return undefined;
   }
 
   private allocPoolAddress(name: string, overload: boolean): string | undefined {
@@ -430,10 +458,11 @@ export class Router extends IosDevice {
     if (!pool) return undefined;
     const a = ipToInt(pool.start);
     const b = ipToInt(pool.end);
-    if (overload) return pool.start;
-    for (let n = a; n <= b; n++) {
+    const reserved = new Set(this.cfg.nat.statics.filter(s => !overload || !s.proto).map(s => s.global));
+    for (const e of this.natTable) if (!overload || e.insideGlobalPort === undefined) reserved.add(e.insideGlobal);
+    for (let n = a; n <= b && n <= a + reserved.size; n++) {
       const ip = intToIp(n);
-      if (!this.natTable.some((e) => e.insideGlobal === ip)) return ip;
+      if (!reserved.has(ip)) return ip;
     }
     return undefined;
   }
@@ -447,6 +476,7 @@ export class Router extends IosDevice {
   override start() {
     super.start();
     this.routing.start();
+    this.standby.start();
     this.every(10000, () => {
       const now = this.net?.time ?? 0;
       this.natTable = this.natTable.filter((e) => e.static || now - e.time < (e.insideLocalPort !== undefined ? 60000 : 86400000));
@@ -456,6 +486,7 @@ export class Router extends IosDevice {
   override stop() {
     super.stop();
     this.stack.reset();
+    this.standby.stop();
     this.dhcpServer.reset();
     this.routing.stop();
     this.natTable = [];
@@ -479,8 +510,12 @@ export class Router extends IosDevice {
   }
 
   loadRunning(cfg: DeviceConfig) {
-    const base = this.defaultConfig();
     const c = structuredClone(cfg) as Partial<RouterConfig>;
+    // serializeRunning records a MAC on every physical port. Restore imported
+    // modules before defaultConfig and before the project reconnects the wires.
+    for (const [name, saved] of Object.entries(c.interfaces ?? {}))
+      if (name.startsWith("Serial") && saved?.mac) this.addSerialPort(name);
+    const base = this.defaultConfig();
     this.cfg = {
       ...base,
       ...c,

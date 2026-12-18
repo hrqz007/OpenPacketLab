@@ -1,3 +1,4 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // IPv4 stack shared by end devices, routers and multilayer switches:
 // ARP, routing table, ICMP, UDP/TCP demultiplexing and a small TCP model.
 
@@ -51,7 +52,9 @@ export interface Route {
   metric: number;
   nextHop?: string;
   iface?: string;
-  /** For default static route marked S*. */
+  /** Distinguish the modeled OSPF external type from internal OSPF routes. */
+  subtype?: "E2";
+  /** Route is a candidate default. */
   candidateDefault?: boolean;
   age?: number;
   /** EIGRP path attributes. */
@@ -108,6 +111,8 @@ export type TcpHandler = (data: string, ctx: { src: string; srcPort: number; dst
 export type UdpHandler = (pkt: Ipv4Packet, udp: UdpDatagram, iface: L3If) => void;
 
 export interface StackHooks {
+  virtualAddress?(iface: L3If, ip: string): MAC | undefined;
+  virtualFrame?(iface: L3If, mac: MAC): boolean;
   /** Return false to drop (ACLs). */
   filter?(dir: "in" | "out", iface: L3If, pkt: Ipv4Packet): boolean;
   /** Translate a packet entering from `iface` before routing (NAT outside→inside). */
@@ -237,13 +242,13 @@ export class IpStack {
   /** Longest prefix match. Returns route and egress interface + next hop. */
   lookup(dst: string): { route: Route; iface: L3If; nextHop: string } | undefined {
     const table = this.routingTable();
-    let best: Route | undefined;
+    const best: Route[] = [];
     for (const r of table) {
-      if (r.code === "L") continue;
-      if (!inNetwork(dst, r.network, r.mask)) continue;
-      if (!best || r.prefix > best.prefix) best = r;
+      if (r.code === "L" || !inNetwork(dst, r.network, r.mask)) continue;
+      if (best.length && r.prefix > best[0].prefix) best.length = 0;
+      if (!best.length || r.prefix === best[0].prefix) best.push(r);
     }
-    if (!best && !this.forwarding && this.defaultGateway) {
+    if (!best.length && !this.forwarding && this.defaultGateway) {
       const gwRoute = table.find((r) => r.code === "C" && inNetwork(this.defaultGateway!, r.network, r.mask));
       if (gwRoute) {
         const iface = this.ifByName(gwRoute.iface!)!;
@@ -254,8 +259,14 @@ export class IpStack {
         };
       }
     }
-    if (!best) return undefined;
-    return this.resolveRoute(best, dst, table, 0);
+    // Stable per-destination sharing. This deliberately does not emulate a
+    // particular vendor's per-flow hash. Skip a path lost before reconvergence.
+    const offset = best.length > 1 ? ipToInt(dst) % best.length : 0;
+    for (let i = 0; i < best.length; i++) {
+      const hop = this.resolveRoute(best[(offset + i) % best.length], dst, table, 0);
+      if (hop?.iface.isUp()) return hop;
+    }
+    return undefined;
   }
 
   private resolveRoute(r: Route, dst: string, table: Route[], depth: number): { route: Route; iface: L3If; nextHop: string } | undefined {
@@ -395,7 +406,7 @@ export class IpStack {
   // --- receiving ------------------------------------------------------------
 
   receive(iface: L3If, frame: EthernetFrame) {
-    if (frame.dst !== BROADCAST_MAC && frame.dst !== iface.mac && !frame.dst.startsWith("01:00:5e")) {
+    if (frame.dst !== BROADCAST_MAC && frame.dst !== iface.mac && !this.hooks.virtualFrame?.(iface,frame.dst) && !frame.dst.startsWith("01:00:5e")) {
       this.owner.drop(frame, "Frame not addressed to this interface");
       return;
     }
@@ -406,7 +417,8 @@ export class IpStack {
   }
 
   private handleArp(iface: L3If, a: ArpPacket) {
-    const forMe = iface.ip && a.targetIp === iface.ip;
+    const virtual = this.hooks.virtualAddress?.(iface,a.targetIp);
+    const forMe = !!virtual || (iface.ip && a.targetIp === iface.ip);
     if (iface.ip && a.senderIp === iface.ip && a.senderMac !== iface.mac) this.hooks.onConflict?.(iface.ip, a.senderMac, iface);
     // Learn/refresh sender (only if for us or already known, like real stacks).
     if (a.senderIp !== ZERO_IP && (forMe || this.arp.has(a.senderIp))) {
@@ -417,10 +429,10 @@ export class IpStack {
     if (a.op === "request" && forMe && a.senderIp !== a.targetIp) {
       iface.output({
         uid: nextUid(),
-        src: iface.mac,
+        src: virtual ?? iface.mac,
         dst: a.senderMac,
         type: "arp",
-        payload: { kind: "arp", op: "reply", senderMac: iface.mac, senderIp: iface.ip!, targetMac: a.senderMac, targetIp: a.senderIp },
+        payload: { kind: "arp", op: "reply", senderMac: virtual ?? iface.mac, senderIp: a.targetIp, targetMac: a.senderMac, targetIp: a.senderIp },
       });
     } else if (a.op === "request" && !forMe && iface.ip && this.hooks.answersArp?.(iface, a.targetIp)) {
       iface.output({
@@ -479,7 +491,7 @@ export class IpStack {
       if (this.groups.has(pkt.dst)) this.deliverLocal(iface, pkt);
       return;
     }
-    if (this.isLocalIp(pkt.dst)) {
+    if (this.isLocalIp(pkt.dst) || this.hooks.virtualAddress?.(iface, pkt.dst)) {
       this.deliverLocal(iface, pkt);
       return;
     }
@@ -563,7 +575,7 @@ export class IpStack {
 
   private handleIcmp(iface: L3If, pkt: Ipv4Packet, m: IcmpMessage) {
     if (m.type === "echo-request") {
-      const src = this.isLocalIp(pkt.dst) ? pkt.dst : iface.ip ?? "";
+      const src = this.isLocalIp(pkt.dst) || this.hooks.virtualAddress?.(iface, pkt.dst) ? pkt.dst : iface.ip ?? "";
       this.send({
         kind: "ipv4",
         id: nextIpId(),

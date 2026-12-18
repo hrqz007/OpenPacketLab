@@ -1,8 +1,11 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // Imports Packet Tracer files (.pkt, .pka) into an OpenPacketLab project: devices, positions,
 // cabling, IOS configurations and host IP settings. Anything without an equivalent is listed in
 // the import report instead of being dropped silently.
 import { Network, type CableType, type Device, type DeviceKind } from "../engine/network";
 import { createDevice, serializeProject, type ProjectFile } from "../engine/project";
+import { ImportBoundary } from "../engine/devices/boundary";
+import { isValidIp, isValidMask } from "../engine/addr";
 import { Router } from "../engine/devices/router";
 import { Switch } from "../engine/devices/switch";
 import { Host } from "../engine/devices/host";
@@ -22,7 +25,13 @@ export interface ImportReport {
   notes: string[];
 }
 
+export interface ImportOptions {
+  /** Explicit sensitivity run only. A saved client entry may conflict with the NIC flag. */
+  tryAmbiguousDhcp?: boolean;
+}
+
 interface PtDevice {
+  engine: XNode;
   index: number;
   ref: string;
   type: string;
@@ -69,6 +78,8 @@ const HOST_KINDS: Record<string, DeviceKind> = {
 
 function kindFor(type: string): DeviceKind | null {
   const t = type.toLowerCase().replace(/[\s_-]/g, "");
+  if (t === "accesspoint" || t === "wirelessrouter") return "ap";
+  if (t === "asa") return "firewall";
   if (t === "router") return "router";
   if (t === "switch" || t === "bridge") return "switch";
   if (t === "multilayerswitch") return "l3switch";
@@ -112,6 +123,7 @@ function readDevices(net: XNode): PtDevice[] {
     const num = (s: string) => (Number.isFinite(parseFloat(s)) ? parseFloat(s) : 0);
     return {
       index,
+      engine: engine ?? d,
       ref: textAt(engine, "SAVE_REF_ID"),
       type: typeNode?.text.trim() ?? "",
       model: typeNode?.attrs.model ?? "",
@@ -135,12 +147,18 @@ function readLinks(net: XNode): PtLink[] {
     const cable = child(l, "CABLE");
     const ports = kids(cable, "PORT");
     const types = kids(cable, "TYPE");
+    let cableType = types.at(-1)?.text.trim() || textAt(l, "TYPE");
+    if (cableType === "eSerial") {
+      const dce = textAt(cable, "DCEDEV"), port = textAt(cable, "DCEPORT");
+      const end = [textAt(cable, "FROM"), textAt(cable, "TO")].indexOf(dce);
+      if (dce && end !== -1 && (!port || port === ports[end]?.text.trim())) cableType = end === 0 ? "eSerialDCE" : "eSerialDTE";
+    }
     return {
       from: textAt(cable, "FROM"),
       fromPort: ports[0]?.text.trim() ?? "",
       to: textAt(cable, "TO"),
       toPort: ports[1]?.text.trim() ?? "",
-      cable: types[types.length - 1]?.text.trim() ?? textAt(l, "TYPE"),
+      cable: cableType,
     };
   });
 }
@@ -157,7 +175,7 @@ function interfacesIn(lines: string[], extra: string[]): string[] {
 }
 
 /** Maps Packet Tracer interface names onto this device's ports. */
-function portMap(dev: Device, ptNames: string[]): Map<string, string> {
+function portMap(dev: Device, ptNames: string[], serialSlots: Set<string>): Map<string, string> {
   const map = new Map<string, string>();
   const ours = dev.ports.filter((p) => p.media !== "console").map((p) => p.name);
   const has = (n: string) => ours.includes(n);
@@ -188,8 +206,11 @@ function portMap(dev: Device, ptNames: string[]): Map<string, string> {
   for (const family of ["eth", "serial"] as const) {
     const free = ours.filter((o) => !used.has(o) && (family === "serial" ? /^Serial/.test(o) : /Ethernet|^Port/.test(o)));
     for (const n of left.filter((x) => (family === "serial" ? /^Serial/.test(x) : /Ethernet/.test(x)))) {
-      const target = free.shift();
-      if (!target) break;
+      let target = free.shift();
+      // A modular chassis can have more serial ports than the base model.
+      // Only physical interface stanzas and wire endpoints establish a slot.
+      if (!target && family === "serial" && dev instanceof Router && serialSlots.has(n) && dev.addSerialPort(n)) target = n;
+      if (!target) continue;
       map.set(n, target);
       used.add(target);
     }
@@ -205,19 +226,70 @@ function renameInterfaces(line: string, map: Map<string, string>): string {
 
 const SKIP = [/^!/, /^version\s/, /^end$/, /^Building configuration/, /^Current configuration/, /^\s*$/];
 
-function applyIos(dev: IosDevice, cfg: string[], map: Map<string, string>, report: ImportReport) {
+function applyIos(dev: IosDevice, cfg: string[], map: Map<string, string>, report: ImportReport, d: PtDevice) {
   const s = new CliSession(dev);
   s.attach(() => {});
   s.mode = "priv";
   s.input("configure terminal");
-  for (const raw of cfg) {
-    if (SKIP.some((r) => r.test(raw.trim()))) continue;
-    const line = renameInterfaces(raw, map);
+  const ports = descendants(d.engine, "PORT");
+  let skipBlock = false;
+  for (const [i, raw] of cfg.entries()) {
+    const trimmed = raw.trim();
+    // Never apply a rejected interface's commands to the preceding interface.
+    if (/^(?:!|interface |router |line |ip (?:route |nat (?:pool |inside source )|dhcp |access-list )|access-list |end$)/i.test(trimmed)) {
+      skipBlock = false;
+      if (String(s.mode) !== "config") {
+        s.input("end");
+        s.input("configure terminal");
+      }
+    }
+    if (SKIP.some((r) => r.test(trimmed))) continue;
+    const line = renameInterfaces(trimmed, map).replace(/^interface (Vlan|Port-channel)\s+(\d+)$/i, "interface $1$2");
+    if (skipBlock) {
+      report.unsupportedCommands.push({ device: dev.hostname, command: line });
+      continue;
+    }
     const before = s.buffer.length;
-    s.input(line.trim());
+    s.input(line);
     report.configLines++;
-    const out = s.buffer.slice(before);
-    if (/% (Invalid|Incomplete|Ambiguous|Unrecognized)/.test(out)) report.unsupportedCommands.push({ device: dev.hostname, command: line.trim() });
+    const failed = /%\s*(Invalid|Incomplete|Ambiguous|Unrecognized|Unknown)/i.test(s.buffer.slice(before));
+    if (failed) report.unsupportedCommands.push({ device: dev.hostname, command: line });
+    // Unsupported authentication/timers cannot be treated as a successful election.
+    if (/^standby\b/i.test(line) && (failed || /\b(?:authentication|msec|delay)\b/i.test(line))
+        && (dev instanceof Switch || dev instanceof Router)) {
+      const group = Number(/^standby\s+(\d+)\b/i.exec(line)?.[1] ?? 0);
+      for (const name of s.ctx.ifaces) {
+        dev.cfg.standby ??= {};
+        const config = dev.cfg.standby[name] ??= { version:1, groups:{} };
+        const record = config.groups[group] ??= {};
+        record.unsupported = true;
+      }
+    }
+    if (/^interface /i.test(line)) {
+      skipBlock = failed || !["if", "range", "subif"].includes(String(s.mode));
+      if (skipBlock || line.includes(".")) continue;
+      const initialSvi = dev instanceof Switch && /^interface Vlan1$/i.test(line);
+      if (!(dev instanceof Router) && !initialSvi) continue;
+      // IOS omits a default no-shutdown. Require a unique, powered, matching saved port.
+      let explicit = false, pair: RegExpMatchArray | null = null;
+      for (let k = i + 1; k < cfg.length; k++) {
+        const cmd = cfg[k].trim();
+        if (/^(?:!|interface |router |end$)/i.test(cmd)) break;
+        if (/^(?:no )?shutdown$/i.test(cmd)) explicit = true;
+        pair ??= cmd.match(/^ip address ([\d.]+) ([\d.]+)$/i);
+      }
+      if (!pair || explicit) continue;
+      if (initialSvi) {
+        // In an IOS running configuration a disabled SVI carries its own shutdown line.
+        // The simulator starts Vlan1 administratively down, unlike other imported SVIs.
+        s.input("no shutdown");
+        continue;
+      }
+      if (!/^interface (?:\w*Ethernet|Serial)/i.test(line)) continue;
+      const matches = ports.filter(p => textAt(p, "IP") === pair![1] && textAt(p, "SUBNET") === pair![2]
+        && /serial/i.test(line) === /serial/i.test(textAt(p, "TYPE")));
+      if (matches.length === 1 && textAt(matches[0], "POWER") === "true") s.input("no shutdown");
+    }
   }
   s.input("end");
   s.detach();
@@ -226,7 +298,7 @@ function applyIos(dev: IosDevice, cfg: string[], map: Map<string, string>, repor
 // ------------------------------------------------------------------ import
 
 /** Converts Packet Tracer XML into an OpenPacketLab project. */
-export function convertPacketTracerXml(xml: string, name = "Imported lab"): { project: ProjectFile; report: ImportReport } {
+export function convertPacketTracerXml(xml: string, name = "Imported lab", options: ImportOptions = {}): { project: ProjectFile; report: ImportReport } {
   const root = parseXml(xml);
   const pt = child(root, "PACKETTRACER5") ?? root.children[0];
   const network = child(pt, "NETWORK");
@@ -246,7 +318,9 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab"): { pr
   for (const d of ptDevices) {
     const kind = kindFor(d.type);
     if (!kind) {
-      if (!/power distribution|patch panel|wall mount|rack|shelf/i.test(d.type)) report.skippedDevices.push(`${d.name} (${d.model || d.type})`);
+      if (/power distribution|patch panel|wall mount|rack|shelf/i.test(d.type))
+        report.notes.push("pt" + d.index + ": infrastructure only, excluded from the forwarding model.");
+      else report.skippedDevices.push(`${d.name} (${d.model || d.type})`);
       continue;
     }
     const linkPorts = ptLinks.flatMap((l) => [l.from === d.ref || l.from === String(d.index) ? l.fromPort : "", l.to === d.ref || l.to === String(d.index) ? l.toPort : ""]).filter(Boolean);
@@ -261,17 +335,37 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab"): { pr
     while (names.has(hostname)) hostname += "_";
     names.add(hostname);
     const id = `pt${d.index}`;
+    if (kind === "ap" || kind === "firewall") variant = d.type;
     const dev = createDevice(kind, id, hostname, variant);
     dev.x = Math.round(d.x - minX + 80);
     dev.y = Math.round(d.y - minY + 80);
     dev.powered = d.powered;
     net.add(dev);
-    const map = portMap(dev, ifNames);
+    const serialSlots = new Set([...linkPorts, ...cfg.flatMap((line) => {
+      const m = /^interface\s+(Serial\d+(?:\/\d+){1,2})$/.exec(line.trim());
+      return m ? [m[1]] : [];
+    })]);
+    const map = portMap(dev, ifNames, serialSlots);
     byRef.set(d.ref || String(d.index), { pt: d, dev, map });
     if (d.ref) byRef.set(String(d.index), { pt: d, dev, map });
 
+    if (dev instanceof ImportBoundary) {
+      dev.setPorts(linkPorts);
+      report.notes.push(id + ": wired topology only (" + d.type + "). Radio and firewall forwarding are unverified.");
+    }
+    if (dev instanceof Switch) {
+      for (const v of kids(child(d.engine, "VLANS"), "VLAN")) {
+        const vid = Number(v.attrs.number);
+        if (Number.isInteger(vid) && vid > 0 && vid < 4095) dev.cfg.vlans[vid] ??= "VLAN" + String(vid).padStart(4, "0");
+      }
+      if (/^(?:2960|3560|3650)(?:-|$)/i.test(d.model)) {
+        dev.cfg.autoMdix = true;
+        report.notes.push(id + ": using model Auto-MDIX default, subject to port settings.");
+      }
+      dev.applyConfig();
+    }
     if (dev instanceof IosDevice && cfg.length) {
-      applyIos(dev, cfg, map, report);
+      applyIos(dev, cfg, map, report, d);
       // Packet Tracer shows its own device name on the canvas; keep it when the config uses a default hostname.
       if (/^(Router|Switch)$/i.test(dev.hostname)) dev.hostname = hostname;
       if (d.startup.length) {
@@ -283,7 +377,25 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab"): { pr
         s.detach();
       }
     } else if (dev instanceof Host) {
-      dev.ipConfig = d.dhcp ? { mode: "dhcp", ip: "", mask: "", gateway: "", dns: "" } : { mode: "static", ip: d.ip, mask: d.mask, gateway: d.gateway, dns: d.dns };
+      if (d.type.toLowerCase() === "ipphone" && linkPorts.includes("Switch")) map.set("Switch", dev.nic.name);
+      const client = child(d.engine, "DHCP_CLIENT");
+      const requests = client ? descendants(client, "PORT_DATA_ENTRY") : [];
+      const wired = descendants(d.engine, "PORT").filter(p => /Copper.*Ethernet/i.test(textAt(p, "TYPE")));
+      const ambiguous = !d.dhcp && !d.ip && wired.length === 1 && textAt(wired[0], "POWER") === "true"
+        && requests.length === 1 && textAt(requests[0], "PORT") === dev.nic.name && linkPorts.includes(dev.nic.name);
+      if (ambiguous) report.notes.push(id + (options.tryAmbiguousDhcp ? ": assumption: retry DHCP on conflicting client record." : ": DHCP client record conflicts with port flag. No lease assumed."));
+      if (dev.services) {
+        const server = descendants(d.engine, "DHCP_SERVER").filter(x => !!child(x, "POOLS"));
+        dev.services.dhcp.enabled = server.length === 1 && /^(1|true)$/i.test(textAt(server[0], "ENABLED"));
+        dev.services.dhcp.pools = server.length !== 1 ? [] : descendants(server[0], "POOL").map(p => ({
+          name: textAt(p, "NAME"), defaultRouter: textAt(p, "DEFAULT_ROUTER"), dns: textAt(p, "DNS_SERVER"),
+          start: textAt(p, "START_IP"), mask: textAt(p, "MASK"), max: Number(textAt(p, "MAX_USERS")),
+        })).filter(p => isValidIp(p.start) && isValidMask(p.mask) && Number.isSafeInteger(p.max) && p.max > 0);
+        dev.services.http.enabled = /^(1|true)$/i.test(textAt(d.engine, "HTTP_SERVER/ENABLED"));
+        dev.services.http.https = /^(1|true)$/i.test(textAt(d.engine, "HTTPS_SERVER/ENABLED"));
+        dev.syncServices();
+      }
+      dev.ipConfig = d.dhcp || (ambiguous && options.tryAmbiguousDhcp) ? { mode: "dhcp", ip: "", mask: "", gateway: "", dns: "" } : { mode: "static", ip: d.ip, mask: d.mask, gateway: d.gateway, dns: d.dns };
       dev.applyConfig();
     }
     report.devices++;

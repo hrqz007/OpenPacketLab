@@ -1,4 +1,8 @@
 node_modules/
+.teaching-build/
+reports/
+*.pkt
+*.pka
 dist/
 src-tauri/target/
 src-tauri/gen/schemas/

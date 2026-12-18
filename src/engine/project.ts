@@ -1,3 +1,4 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // Project file format (.opl, JSON) and the device factory.
 
 import { Device, Network, LINK_FAULTS, type CableType, type DeviceKind, type LinkFault } from "./network";
@@ -96,12 +97,17 @@ export const LIBRARY: DeviceTemplate[] = [
   { kind: "iot", label: "IoT Sensor", category: "End Devices", prefix: "IoT", description: "Small connected sensor." },
 ];
 
+import { ImportBoundary } from "./devices/boundary";
+
 export function createDevice(kind: DeviceKind, id: string, hostname: string, variant?: string): Device {
   const withVty = <T extends Router | Switch>(d: T): T => {
     installRemoteServer(d);
     return d;
   };
   switch (kind) {
+    case "ap":
+    case "firewall":
+      return new ImportBoundary(id, hostname, kind, variant ?? kind);
     case "router":
       return withVty(new Router(id, hostname, (variant as RouterModel) ?? "router"));
     case "switch":
@@ -116,7 +122,7 @@ export function createDevice(kind: DeviceKind, id: string, hostname: string, var
 }
 
 export function variantOf(d: Device): string | undefined {
-  return d instanceof Router ? d.variant : undefined;
+  return d instanceof Router ? d.variant : d instanceof ImportBoundary ? d.model : undefined;
 }
 
 export function serializeProject(net: Network, meta: { name: string; description?: string; created?: string; notes?: NoteRecord[]; view?: ProjectFile["view"]; guide?: LabGuide | null }): ProjectFile {

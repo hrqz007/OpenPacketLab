@@ -1,3 +1,8 @@
+<!-- Modified by BTTC Network Teaching Team, 2026. -->
+> **网络问辩 · 教学开发分支**　[中文使用说明与能力边界](docs/teaching-engine.md) · [EtherChannel](docs/etherchannel-teaching.md)
+>
+> This branch adds a headless teaching runner and protocol experiments. The original introduction follows. See the upstream project for official releases.
+
 <div align="center">
 
 <img src="public/icon.svg" width="112" height="112" alt="OpenPacketLab logo">

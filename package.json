@@ -20,7 +20,9 @@
     "tauri": "tauri",
     "app:dev": "tauri dev",
     "app:build": "tauri build",
-    "opl": "node scripts/opl.mjs"
+    "opl": "node scripts/opl.mjs",
+    "teaching:build": "node scripts/teaching/build.mjs",
+    "teaching:run": "node scripts/teaching/run.mjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.2",

@@ -1,10 +1,13 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // Output of `show` commands and running-config generation.
 
 import { macDotted, maskToPrefix, networkOf, wildcardToMask } from "../addr";
 import type { Route } from "../ipstack";
+import { OSPF_DEFAULT_PATHS, RIP_DEFAULT_PATHS } from "../devices/routing";
 import { formatEntry } from "../devices/acl";
 import type { IosDevice } from "../devices/ios";
 import { Router, shortIfName } from "../devices/router";
+import { standbyLines } from "../devices/standby";
 import { Switch } from "../devices/switch";
 import { compressVlans } from "./parser";
 import { encodeType7, hashSecret } from "./passwords";
@@ -85,6 +88,7 @@ export function allIfNames(dev: IosDevice): string[] {
   }
   const sw = dev as Switch;
   const names = sw.ports.filter((p) => p.media !== "console").map((p) => p.name);
+  for (const po of sw.channels.values()) names.push(po.name);
   for (const v of Object.keys(sw.cfg.svis)) names.push(`Vlan${v}`);
   return names;
 }
@@ -109,7 +113,7 @@ export function showInterfaces(dev: IosDevice, only?: string): string {
     const s = ifStatus(dev, n);
     const p = dev instanceof Router ? dev.parentPort(n) : dev.port(n);
     const mac = dev instanceof Router ? dev.l3Interfaces().find((i) => i.name === n)?.mac : p?.mac;
-    const typ = n.startsWith("Serial") ? "Serial" : n.startsWith("Loopback") ? "Loopback" : n.startsWith("Vlan") ? "EtherSVI" : p?.speed === 1000 ? "Gigabit Ethernet" : "Fast Ethernet";
+    const typ = n.startsWith("Port-channel") ? "EtherChannel" : n.startsWith("Serial") ? "Serial" : n.startsWith("Loopback") ? "Loopback" : n.startsWith("Vlan") ? "EtherSVI" : p?.speed === 1000 ? "Gigabit Ethernet" : "Fast Ethernet";
     out.push(`${n} is ${s.status}, line protocol is ${s.protocol}${s.protocol === "down" && s.status === "up" && dev instanceof Switch ? " (notconnect)" : ""}`);
     out.push(`  Hardware is ${typ}${mac && !n.startsWith("Serial") && !n.startsWith("Loopback") ? `, address is ${macDotted(mac)} (bia ${macDotted(mac)})` : ""}`);
     if (p?.description) out.push(`  Description: ${p.description}`);
@@ -118,7 +122,7 @@ export function showInterfaces(dev: IosDevice, only?: string): string {
       if (mask) out.push(`  Internet address is ${s.ip}/${maskToPrefix(mask)}`);
     }
     const op = p && p.media !== "serial" ? p.oper : undefined;
-    const bw = p ? (p.speed >= 1 ? (op && p.link ? op.speed : p.speed) * 1000 : 1544) : 8000000;
+    const bw = p && n.startsWith("Port-channel") ? p.speed * 1000 : p ? (p.speed >= 1 ? (op && p.link ? op.speed : p.speed) * 1000 : 1544) : 8000000;
     const st = p?.stats;
     const rel = st && st.inPackets + st.inErrors > 0 ? Math.max(1, Math.round(255 * (1 - st.inErrors / (st.inPackets + st.inErrors)))) : 255;
     out.push(`  MTU ${p?.mtu ?? 1500} bytes, BW ${bw} Kbit/sec, DLY ${p && p.speed >= 1000 ? 10 : p?.media === "serial" ? 20000 : 100} usec,`);
@@ -191,22 +195,24 @@ export function showIpRoute(dev: IosDevice, filter?: string): string {
     const subnetted = rs.length > 1 || (rs[0].prefix !== Number(key.split("/")[1]) && rs[0].prefix !== 0);
     if (subnetted) {
       const masks = new Set(rs.map((r) => r.prefix));
-      lines.push(`     ${key.split("/")[0]}/${key.split("/")[1]} is ${masks.size > 1 ? "variably " : ""}subnetted, ${rs.length} subnets${masks.size > 1 ? `, ${masks.size} masks` : ""}`);
+      const subnets = new Set(rs.map((r) => r.network + "/" + r.prefix));
+      lines.push(`     ${key.split("/")[0]}/${key.split("/")[1]} is ${masks.size > 1 ? "variably " : ""}subnetted, ${subnets.size} subnets${masks.size > 1 ? `, ${masks.size} masks` : ""}`);
     }
-    for (const r of rs) lines.push(formatRoute(r, subnetted));
+    for (const r of rs) lines.push(formatRoute(r, stack.now));
   }
   return lines.join("\n");
 }
 
-function formatRoute(r: Route, indent: boolean): string {
-  const code = r.code === "S" && r.prefix === 0 ? "S*" : r.code === "O" && r.prefix === 0 ? "O*E2" : r.code;
+function formatRoute(r: Route, now: number): string {
+  const code = r.code + (r.candidateDefault ? "*" : "") + (r.subtype ?? "");
   const dest = `${r.network}/${r.prefix}`;
   const head = `${pad(code, 9)}${dest}`;
-  void indent;
+  const seconds = Math.max(0, Math.floor((now - (r.age ?? now)) / 1000));
+  const age = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((n) => String(n).padStart(2, "0")).join(":");
   if (r.code === "C") return `${head} is directly connected, ${r.iface}`;
   if (r.code === "L") return `${head} is directly connected, ${r.iface}`;
   if (r.code === "S" && !r.nextHop) return `${head} is directly connected, ${r.iface}`;
-  return `${head} [${r.ad}/${r.metric}] via ${r.nextHop}${r.iface && r.code !== "S" ? `, 00:00:${String(Math.floor(Math.random() * 30)).padStart(2, "0")}, ${r.iface}` : r.iface ? `, ${r.iface}` : ""}`;
+  return `${head} [${r.ad}/${r.metric}] via ${r.nextHop}${r.iface && r.age !== undefined ? `, ${age}, ${r.iface}` : r.iface ? `, ${r.iface}` : ""}`;
 }
 
 export function showArp(dev: IosDevice): string {
@@ -230,7 +236,7 @@ export function showVlanBrief(sw: Switch, brief = true): string {
   const lines = [`${pad("VLAN", 5)}${pad("Name", 33)}${pad("Status", 10)}Ports`, `${"-".repeat(4)} ${"-".repeat(32)} ${"-".repeat(9)} ${"-".repeat(31)}`];
   for (const [k, name] of Object.entries(sw.cfg.vlans).sort((a, b) => Number(a[0]) - Number(b[0]))) {
     const v = Number(k);
-    const ports = sw.ports.filter((p) => p.media !== "console" && sw.opMode(p) === "access" && sw.portCfg(p).accessVlan === v).map((p) => p.short);
+    const ports = sw.forwardingPorts().filter((p) => p.media !== "console" && sw.opMode(p) === "access" && sw.portCfg(p).accessVlan === v).map((p) => p.short);
     const status = v >= 1002 && v <= 1005 ? "act/unsup" : "active";
     const chunks: string[] = [];
     for (let i = 0; i < ports.length; i += 4) chunks.push(ports.slice(i, i + 4).join(", "));
@@ -245,7 +251,7 @@ export function showVlanBrief(sw: Switch, brief = true): string {
 }
 
 export function showTrunk(sw: Switch): string {
-  const trunks = sw.ports.filter((p) => p.media !== "console" && sw.opMode(p) === "trunk" && p.isUp);
+  const trunks = sw.forwardingPorts().filter((p) => p.media !== "console" && sw.opMode(p) === "trunk" && p.isUp);
   if (!trunks.length) return "";
   const lines = [`${pad("Port", 12)}${pad("Mode", 13)}${pad("Encapsulation", 15)}${pad("Status", 13)}Native vlan`];
   for (const p of trunks) {
@@ -264,6 +270,22 @@ export function showTrunk(sw: Switch): string {
   return lines.join("\n");
 }
 
+export function showEtherChannelSummary(sw: Switch): string {
+  const groups = sw.etherChannels();
+  const lines = [
+    "Flags: D - down, P - bundled, s - suspended, U - in use, S - Layer 2, R - Layer 3",
+    "Number of channel-groups in use: " + groups.length,
+    "Group  Port-channel  Protocol  Ports",
+  ];
+  for (const { group, port, routed, protocol, members } of groups) {
+    const name = port.short + "(" + (routed ? "R" : "S") + (port.isUp ? "U" : "D") + ")";
+    const ports = members.map(m => m.port.short + "(" + m.state + ")").join(" ");
+    lines.push(pad(group, 7) + pad(name, 14) + pad(protocol, 10) + ports);
+    for (const m of members) if (m.reason) lines.push("  " + m.port.short + ": " + m.reason);
+  }
+  return lines.join("\n");
+}
+
 export function showSpanningTree(sw: Switch): string {
   if (!sw.cfg.stp.enabled) return "No spanning tree instance exists.";
   const { rootId, rootCost, rootPort } = sw.rootInfo();
@@ -275,7 +297,7 @@ export function showSpanningTree(sw: Switch): string {
     `  Spanning tree enabled protocol ${sw.cfg.stp.mode === "rapid-pvst" ? "rstp" : "ieee"}`,
     `  Root ID    Priority    ${rp}`,
     `             Address     ${rmac}`,
-    rootId === bid ? "             This bridge is the root" : `             Cost        ${rootCost}\n             Port        ${rootPort ? sw.ports.indexOf(rootPort) + 1 : 0} (${rootPort?.name ?? ""})`,
+    rootId === bid ? "             This bridge is the root" : `             Cost        ${rootCost}\n             Port        ${rootPort ? sw.portNumber(rootPort) : 0} (${rootPort?.name ?? ""})`,
     "             Hello Time  2 sec  Max Age 20 sec  Forward Delay 15 sec",
     "",
     `  Bridge ID  Priority    ${bp}  (priority ${sw.cfg.stp.priority} sys-id-ext 1)`,
@@ -286,13 +308,13 @@ export function showSpanningTree(sw: Switch): string {
     `${pad("Interface", 20)}${pad("Role", 5)}${pad("Sts", 4)}${pad("Cost", 10)}${pad("Prio.Nbr", 9)}Type`,
     `${"-".repeat(19)} ${"-".repeat(4)} ${"-".repeat(3)} ${"-".repeat(9)} ${"-".repeat(8)} ${"-".repeat(24)}`,
   ];
-  for (const p of sw.ports) {
+  for (const p of sw.forwardingPorts()) {
     if (p.media === "console" || !p.isUp || sw.opMode(p) === "routed") continue;
     const info = sw.stp.get(p);
     const role = { root: "Root", designated: "Desg", alternate: "Altn", disabled: "Disa" }[info?.role ?? "disabled"];
     const sts = { forwarding: "FWD", blocking: "BLK", listening: "LIS", learning: "LRN", disabled: "DIS" }[p.stpState];
     const cost = p.speed >= 1000 ? 4 : p.speed >= 100 ? 19 : 100;
-    lines.push(`${pad(p.short, 20)}${pad(role, 5)}${pad(sts, 4)}${pad(cost, 10)}${pad(`128.${sw.ports.indexOf(p) + 1}`, 9)}P2p${sw.portCfg(p).portfast ? " Edge" : ""}`);
+    lines.push(`${pad(p.short, 20)}${pad(role, 5)}${pad(sts, 4)}${pad(cost, 10)}${pad(`128.${sw.portNumber(p)}`, 9)}P2p${sw.portCfg(p).portfast ? " Edge" : ""}`);
   }
   return lines.join("\n");
 }
@@ -332,6 +354,7 @@ export function showAccessLists(dev: Router | Switch, only?: string): string {
 }
 
 export function showDhcpBinding(dev: Router | Switch): string {
+  dev.dhcpServer.expire();
   const lines = ["IP address       Client-ID/              Lease expiration        Type", "                 Hardware address"];
   for (const b of dev.dhcpServer.bindings.values()) lines.push(`${pad(b.ip, 17)}${pad(macDotted(b.mac), 24)}${pad("--", 24)}Automatic`);
   return lines.join("\n");
@@ -384,10 +407,10 @@ export function showIpProtocols(r: Router | Switch): string {
   const out: string[] = [];
   const c = r.cfg.routing;
   if (c.rip) {
-    out.push(`Routing Protocol is "rip"`, "  Sending updates every 30 seconds", "  Invalid after 180 seconds, hold down 180, flushed after 240", `  Redistributing: rip${c.rip.redistributeStatic ? ", static" : ""}`, `  Default version control: send version ${c.rip.version}, receive ${c.rip.version === 2 ? "2" : "any version"}`, `  Automatic network summarization is ${c.rip.autoSummary ? "in effect" : "not in effect"}`, "  Maximum path: 4", "  Routing for Networks:", ...c.rip.networks.map((n) => `\t${n}`), ...(c.rip.passive.length ? ["  Passive Interface(s):", ...c.rip.passive.map((p) => `\t${p}`)] : []), "  Distance: (default is 120)", "");
+    out.push(`Routing Protocol is "rip"`, "  Sending updates every 30 seconds", "  Invalid after 180 seconds, hold down 180, flushed after 240", `  Redistributing: rip${c.rip.redistributeStatic ? ", static" : ""}`, `  Default version control: send version ${c.rip.version}, receive ${c.rip.version === 2 ? "2" : "any version"}`, `  Automatic network summarization is ${c.rip.autoSummary ? "in effect" : "not in effect"}`, "  Maximum path: " + (c.rip.maximumPaths ?? RIP_DEFAULT_PATHS), "  Routing for Networks:", ...c.rip.networks.map((n) => `\t${n}`), ...(c.rip.passive.length ? ["  Passive Interface(s):", ...c.rip.passive.map((p) => `\t${p}`)] : []), "  Distance: (default is 120)", "");
   }
   if (c.ospf) {
-    out.push(`Routing Protocol is "ospf ${c.ospf.pid}"`, `  Router ID ${r.routing.routerId()}`, "  Number of areas in this router is 1. 1 normal 0 stub 0 nssa", "  Maximum path: 4", "  Routing for Networks:", ...c.ospf.networks.map((n) => `    ${n.network} ${n.wildcard} area ${n.area}`), ...(c.ospf.passive.length ? ["  Passive Interface(s):", ...c.ospf.passive.map((p) => `    ${p}`)] : []), "  Distance: (default is 110)", "");
+    out.push(`Routing Protocol is "ospf ${c.ospf.pid}"`, `  Router ID ${r.routing.routerId()}`, "  Number of areas in this router is 1. 1 normal 0 stub 0 nssa", "  Maximum path: " + (c.ospf.maximumPaths ?? OSPF_DEFAULT_PATHS), "  Routing for Networks:", ...c.ospf.networks.map((n) => `    ${n.network} ${n.wildcard} area ${n.area}`), ...(c.ospf.passive.length ? ["  Passive Interface(s):", ...c.ospf.passive.map((p) => `    ${p}`)] : []), "  Distance: (default is 110)", "");
   }
   if (c.eigrp) {
     out.push(`Routing Protocol is "eigrp ${c.eigrp.asn}"`, "  EIGRP-IPv4 Protocol for AS(" + c.eigrp.asn + ")", "    Metric weight K1=1, K2=0, K3=1, K4=0, K5=0", `    Router-ID: ${r.routing.routerId()}`, `  Automatic Summarization: ${c.eigrp.autoSummary ? "enabled" : "disabled"}`, "  Maximum path: 4", "  Routing for Networks:", ...c.eigrp.networks.map((n) => `     ${n.network}${n.wildcard ? " " + n.wildcard : ""}`), "  Distance: internal 90 external 170", "");
@@ -529,6 +552,7 @@ function routingLines(dev: Router | Switch): string[] {
   }
   if (c.ospf) {
     out.push(`router ospf ${c.ospf.pid}`);
+    if (c.ospf.maximumPaths) out.push(" maximum-paths " + c.ospf.maximumPaths);
     if (c.ospf.routerId) out.push(` router-id ${c.ospf.routerId}`);
     out.push(" log-adjacency-changes");
     if (c.ospf.refBandwidth !== 100) out.push(` auto-cost reference-bandwidth ${c.ospf.refBandwidth}`);
@@ -542,6 +566,7 @@ function routingLines(dev: Router | Switch): string[] {
     if (c.rip.version === 2) out.push(" version 2");
     for (const p of c.rip.passive) out.push(` passive-interface ${p}`);
     for (const n of c.rip.networks) out.push(` network ${n}`);
+    if (c.rip.maximumPaths) out.push(" maximum-paths " + c.rip.maximumPaths);
     if (c.rip.defaultOriginate) out.push(" default-information originate");
     if (c.rip.redistributeStatic) out.push(" redistribute static");
     if (c.rip.redistributeConnected) out.push(" redistribute connected");
@@ -557,7 +582,8 @@ function staticRouteLines(routes: { network: string; mask: string; nextHop?: str
 
 export function runningConfig(dev: IosDevice): string {
   const out: string[] = [...commonHeader(dev)];
-  if (dev instanceof Router) {
+  if (dev instanceof Router || (dev instanceof Switch && dev.layer3)) {
+    if (dev.cfg.serviceDhcp === false) out.push("no service dhcp");
     const c = dev.cfg;
     for (const e of c.dhcpExcluded) out.push(`ip dhcp excluded-address ${e.from}${e.to !== e.from ? " " + e.to : ""}`);
     if (c.dhcpExcluded.length) out.push("!");
@@ -566,9 +592,13 @@ export function runningConfig(dev: IosDevice): string {
       if (p.network) out.push(` network ${p.network} ${p.mask}`);
       if (p.defaultRouter) out.push(` default-router ${p.defaultRouter}`);
       if (p.dns) out.push(` dns-server ${p.dns}`);
+      if (p.lease !== undefined) out.push(p.lease === 0x7fffffff ? " lease infinite" : " lease " + Math.floor(p.lease / 86400) + " " + Math.floor(p.lease % 86400 / 3600));
       if (p.domain) out.push(` domain-name ${p.domain}`);
       out.push("!");
     }
+  }
+  if (dev instanceof Router) {
+    const c = dev.cfg;
     out.push(...commonUsers(dev));
     if (!c.ipRouting) out.push("no ip routing", "!");
     for (const name of Object.keys(c.interfaces).sort(ifSort)) {
@@ -584,6 +614,7 @@ export function runningConfig(dev: IosDevice): string {
       for (const h of i.helpers) out.push(` ip helper-address ${h}`);
       if (i.aclIn) out.push(` ip access-group ${i.aclIn} in`);
       if (i.aclOut) out.push(` ip access-group ${i.aclOut} out`);
+      out.push(...standbyLines(c.standby, name));
       if (i.nat) out.push(` ip nat ${i.nat}`);
       if (i.ospfCost) out.push(` ip ospf cost ${i.ospfCost}`);
       const p = dev.port(name);
@@ -613,7 +644,7 @@ export function runningConfig(dev: IosDevice): string {
     if (c.stp.priority !== 32768) out.push(`spanning-tree vlan 1 priority ${c.stp.priority}`);
     if (!c.stp.enabled) out.push("no spanning-tree vlan 1");
     out.push("!");
-    for (const p of sw.ports) {
+    for (const p of [...sw.ports, ...sw.channels.values()]) {
       if (p.media === "console") continue;
       const i = sw.portCfg(p);
       out.push(`interface ${p.name}`);
@@ -642,7 +673,9 @@ export function runningConfig(dev: IosDevice): string {
       }
       if (i.speed !== "auto") out.push(` speed ${i.speed}`);
       if (i.duplex !== "auto") out.push(` duplex ${i.duplex}`);
-      if (i.channelGroup) out.push(` channel-group ${i.channelGroup} mode active`);
+      if (i.autoMdix !== undefined) out.push(i.autoMdix ? " mdix auto" : " no mdix auto");
+      if (i.channelGroup && i.channelMode) out.push(" channel-group " + i.channelGroup + " mode " + i.channelMode);
+      else if (i.channelGroup) out.push(" ! channel-group " + i.channelGroup + " mode unknown");
       if (i.shutdown) out.push(" shutdown");
       out.push("!");
     }
@@ -652,6 +685,7 @@ export function runningConfig(dev: IosDevice): string {
       if (s.ip && s.mask) out.push(` ip address ${s.ip} ${s.mask}`);
       else out.push(" no ip address");
       for (const h of s.helpers) out.push(` ip helper-address ${h}`);
+      out.push(...standbyLines(c.standby, "Vlan" + k));
       if (s.aclIn) out.push(` ip access-group ${s.aclIn} in`);
       if (s.aclOut) out.push(` ip access-group ${s.aclOut} out`);
       if (s.shutdown) out.push(" shutdown");

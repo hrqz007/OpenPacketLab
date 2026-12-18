@@ -1,3 +1,4 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // Dynamic routing: RIPv2 and OSPF (single LSDB, point-to-point and broadcast
 // segments), plus EIGRP (simplified distance vector with composite metric).
 
@@ -7,6 +8,7 @@ import type { Device } from "../network";
 import { nextIpId, type EigrpPacket, type Ipv4Packet, type OspfLsa, type OspfPacket, type RipMessage } from "../packets";
 
 export interface RipConfig {
+  maximumPaths?: number;
   version: 1 | 2;
   networks: string[];
   passive: string[];
@@ -17,6 +19,7 @@ export interface RipConfig {
 }
 
 export interface OspfConfig {
+  maximumPaths?: number;
   pid: number;
   routerId?: string;
   networks: { network: string; wildcard: string; area: number }[];
@@ -56,11 +59,20 @@ export function defaultEigrp(asn: number): EigrpConfig {
   return { asn, networks: [], passive: [], autoSummary: false, redistributeStatic: false };
 }
 
+// Lab profile defaults. The installation limit does not change the SPF graph.
+export const OSPF_DEFAULT_PATHS = 6;
+export const RIP_DEFAULT_PATHS = 4;
+
+function byHop(a: Route, b: Route) {
+  return ipToInt(a.nextHop!) - ipToInt(b.nextHop!) || a.iface!.localeCompare(b.iface!);
+}
+
 const RIP_GROUP = "224.0.0.9";
 const OSPF_GROUP = "224.0.0.5";
 const EIGRP_GROUP = "224.0.0.10";
 
 interface OspfNeighbor {
+  area: number;
   rid: string;
   ip: string;
   iface: string;
@@ -85,8 +97,11 @@ function eigrpIfMetric(speedMbps: number) {
 }
 
 export class RoutingProcesses {
-  private ripTimer = false;
+  /** All best OSPF first hops before the per-prefix installation limit. */
+  ospfCandidates: Route[] = [];
   private ripTrigger?: { cancel(): void };
+  private ripCandidates = new Map<string, Route>();
+  private ripAdvertised = new Map<string, RipMessage["routes"]>();
   ospfNeighbors = new Map<string, OspfNeighbor>(); // key iface|rid
   lsdb = new Map<string, OspfLsa>();
   private ospfIfSig = "";
@@ -124,6 +139,14 @@ export class RoutingProcesses {
 
   stop() {
     this.running = false;
+    this.spfPending?.cancel();
+    this.spfPending = undefined;
+    this.ripCandidates.clear();
+    this.ripAdvertised.clear();
+    this.ripTrigger?.cancel();
+    this.ripTrigger = undefined;
+    this.ospfIfSig = "";
+    this.ospfCandidates = [];
     this.stack.dynamic.set("rip", []);
     this.stack.dynamic.set("ospf", []);
     this.stack.dynamic.set("eigrp", []);
@@ -135,14 +158,19 @@ export class RoutingProcesses {
   /** Called after configuration changes. */
   apply() {
     const c = this.cfg();
-    if (c.rip) this.stack.groups.add(RIP_GROUP);
-    else {
+    if (c.rip) {
+      this.stack.groups.add(RIP_GROUP);
+      this.selectRip();
+    } else {
+      this.ripCandidates.clear();
+      this.ripAdvertised.clear();
       this.stack.groups.delete(RIP_GROUP);
       this.stack.dynamic.set("rip", []);
     }
     if (c.ospf) this.stack.groups.add(OSPF_GROUP);
     else {
       this.stack.groups.delete(OSPF_GROUP);
+      this.ospfCandidates = [];
       this.stack.dynamic.set("ospf", []);
       this.ospfNeighbors.clear();
       this.lsdb.clear();
@@ -166,10 +194,7 @@ export class RoutingProcesses {
     if (!this.running) return;
     const c = this.cfg();
     if (c.rip) {
-      // Drop routes learned through interfaces that went down.
-      const up = new Set(this.stack.activeIfs().map((i) => i.name));
-      const routes = (this.stack.dynamic.get("rip") ?? []).filter((r) => up.has(r.iface!));
-      this.stack.dynamic.set("rip", routes);
+      this.selectRip();
       this.triggerRip();
     }
     if (c.ospf) {
@@ -215,7 +240,7 @@ export class RoutingProcesses {
     for (const out of ifs) {
       if (c.passive.includes(out.name)) continue;
       const routes: RipMessage["routes"] = [];
-      const seen = new Set<string>();
+      const seen = new Map<string, number>();
       const add = (network: string, mask: string, metric: number) => {
         let net = network;
         let m = mask;
@@ -227,23 +252,32 @@ export class RoutingProcesses {
           }
         }
         const k = `${net}/${m}`;
-        if (seen.has(k)) return;
-        seen.add(k);
+        const idx = seen.get(k);
+        if (idx !== undefined) {
+          routes[idx].metric = Math.min(routes[idx].metric, metric);
+          return;
+        }
+        seen.set(k, routes.length);
         routes.push({ network: net, mask: m, metric });
       };
       for (const i of ifs) add(networkOf(i.ip!, i.mask!), i.mask!, 1);
       if (c.redistributeConnected)
         for (const i of this.stack.activeIfs()) add(networkOf(i.ip!, i.mask!), i.mask!, 1);
+      // Poison reverse on all interfaces from which a best path was learned.
+      const reverse = new Set(learned.filter((r) => r.iface === out.name).map((r) => r.network + "/" + r.mask));
       for (const r of learned) {
-        if (r.iface === out.name) {
-          // Split horizon with poison reverse.
-          continue;
-        }
-        add(r.network, r.mask, Math.min(16, r.metric + 1));
+        add(r.network, r.mask, reverse.has(r.network + "/" + r.mask) ? 16 : Math.min(16, r.metric + 1));
       }
       const table = this.stack.routingTable();
       if (c.redistributeStatic) for (const r of table) if (r.code === "S" && r.prefix > 0) add(r.network, r.mask, 1);
       if (c.defaultOriginate && table.some((r) => r.code === "S" && r.prefix === 0)) add("0.0.0.0", "0.0.0.0", 1);
+      // Send a triggered withdrawal for destinations that disappeared since
+      // the previous advertisement, including disconnected local networks.
+      const previous = this.ripAdvertised.get(out.name);
+      this.ripAdvertised.set(out.name, routes.filter((r) => r.metric < 16));
+      for (const old of previous ?? []) {
+        if (!seen.has(old.network + "/" + old.mask)) routes.push({ ...old, metric: 16 });
+      }
       if (!routes.length) continue;
       this.stack.sendUdp(RIP_GROUP, 520, 520, { kind: "rip", command: "response", version: 2, routes }, { iface: out, src: out.ip, ttl: 1 });
     }
@@ -254,63 +288,52 @@ export class RoutingProcesses {
     if (!c || msg.command !== "response") return;
     if (!this.ripIfs().some((i) => i.name === iface.name)) return;
     if (!iface.ip || !iface.mask || !inNetwork(pkt.src, iface.ip, iface.mask)) return;
-    const routes = [...(this.stack.dynamic.get("rip") ?? [])];
-    let changed = false;
-    const connected = this.stack.connectedRoutes();
+    if (this.stack.isLocalIp(pkt.src)) return;
     for (const r of msg.routes) {
-      if (connected.some((cr) => cr.network === r.network && cr.mask === r.mask)) continue;
-      const metric = Math.min(16, r.metric);
-      const idx = routes.findIndex((x) => x.network === r.network && x.mask === r.mask);
-      const cur = idx >= 0 ? routes[idx] : undefined;
-      if (metric >= 16) {
-        if (cur && cur.nextHop === pkt.src) {
-          routes.splice(idx, 1);
-          changed = true;
-        }
+      const key = [r.network, r.mask, iface.name, pkt.src].join("|");
+      if (r.metric >= 16) {
+        this.ripCandidates.delete(key);
         continue;
       }
-      const entry: Route = {
-        code: "R",
-        network: r.network,
-        mask: r.mask,
-        prefix: maskToPrefix(r.mask),
-        ad: 120,
-        metric,
-        nextHop: pkt.src,
-        iface: iface.name,
-        age: this.now,
-      };
-      if (!cur) {
-        routes.push(entry);
-        changed = true;
-      } else if (cur.nextHop === pkt.src) {
-        if (cur.metric !== metric) changed = true;
-        routes[idx] = entry;
-      } else if (metric < cur.metric) {
-        routes[idx] = entry;
-        changed = true;
-      } else if (metric === cur.metric) {
-        // Equal-cost path: keep both.
-        if (!routes.some((x) => x.network === r.network && x.mask === r.mask && x.nextHop === pkt.src)) {
-          routes.push(entry);
-        } else {
-          const j = routes.findIndex((x) => x.network === r.network && x.mask === r.mask && x.nextHop === pkt.src);
-          routes[j] = entry;
-        }
-      }
+      if (!Number.isInteger(r.metric) || r.metric < 1) continue;
+      this.ripCandidates.set(key, {
+        code: "R", network: r.network, mask: r.mask, prefix: maskToPrefix(r.mask),
+        ad: 120, metric: r.metric, nextHop: pkt.src, iface: iface.name, age: this.now,
+        candidateDefault: r.mask === "0.0.0.0",
+      });
     }
-    this.stack.dynamic.set("rip", routes);
-    if (changed) this.triggerRip();
+    if (this.selectRip()) this.triggerRip();
+  }
+
+  // Store paths by prefix AND sender. Poisoning or expiring one next hop
+  // must not withdraw an unrelated route or leave a stale ECMP entry.
+  private selectRip() {
+    const ifs = new Map(this.ripIfs().map((i) => [i.name, i]));
+    const connected = new Set(this.stack.connectedRoutes().map((r) => r.network + "/" + r.mask));
+    const byPrefix = new Map<string, Route[]>();
+    for (const [key, entry] of this.ripCandidates) {
+      const iface = ifs.get(entry.iface!);
+      if (!iface || !inNetwork(entry.nextHop!, iface.ip!, iface.mask!) || this.now - entry.age! >= 180000) {
+        this.ripCandidates.delete(key);
+        continue;
+      }
+      const prefix = entry.network + "/" + entry.mask;
+      if (connected.has(prefix)) continue;
+      const best = byPrefix.get(prefix);
+      if (!best || entry.metric < best[0].metric) byPrefix.set(prefix, [entry]);
+      else if (entry.metric === best[0].metric) best.push(entry);
+    }
+    const max = this.cfg().rip?.maximumPaths ?? RIP_DEFAULT_PATHS;
+    const next = [...byPrefix.values()].flatMap((routes) => routes.sort(byHop).slice(0, max));
+    const previous = this.stack.dynamic.get("rip") ?? [];
+    this.stack.dynamic.set("rip", next);
+    return previous.length !== next.length || previous.some((r, i) =>
+      r.network !== next[i].network || r.mask !== next[i].mask || r.nextHop !== next[i].nextHop ||
+      r.iface !== next[i].iface || r.metric !== next[i].metric);
   }
 
   private ripAge() {
-    const routes = this.stack.dynamic.get("rip");
-    if (!routes?.length) return;
-    const fresh = routes.filter((r) => this.now - (r.age ?? 0) < 180000);
-    if (fresh.length !== routes.length) {
-      this.stack.dynamic.set("rip", fresh);
-      this.triggerRip();
-    }
+    if (this.ripCandidates.size && this.selectRip()) this.triggerRip();
   }
 
   // ---------------------------------------------------------------- OSPF
@@ -368,7 +391,10 @@ export class RoutingProcesses {
     }
     // Interfaces can come up without a link event (an SVI once its VLAN
     // forwards): advertise them as soon as the hello timer notices.
-    const sig = this.ospfIfs().map((x) => x.iface.name).join(",");
+    const sig = JSON.stringify([
+      this.ospfIfs().map(({ iface, area }) => [iface.name, iface.ip, iface.mask, area, this.ospfCost(iface)]),
+      this.announceDefault(),
+    ]);
     if (sig !== this.ospfIfSig) {
       this.ospfIfSig = sig;
       changed = true;
@@ -388,24 +414,29 @@ export class RoutingProcesses {
     const c = this.cfg().ospf;
     if (!c) return;
     const mine = this.ospfIfs().find((x) => x.iface.name === iface.name);
-    if (!mine) return;
+    if (!mine || c.passive.includes(iface.name) || p.area !== mine.area) return;
+    if (!iface.pointToPoint && !inNetwork(pkt.src, iface.ip!, iface.mask!)) return;
     const rid = this.routerId();
+    if (p.routerId === rid) return;
     if (p.type === "hello") {
-      if (c.passive.includes(iface.name)) return;
-      if (p.area !== mine.area) return;
-      if (p.routerId === rid) return;
+      if ((p.helloInterval ?? 10) !== 10 || (p.deadInterval ?? 40) !== 40) return;
       const key = `${iface.name}|${p.routerId}`;
       let n = this.ospfNeighbors.get(key);
       const seesMe = (p.neighbors ?? []).includes(rid);
       if (!n) {
-        n = { rid: p.routerId, ip: pkt.src, iface: iface.name, state: "INIT", lastHello: this.now, priority: 1 };
+        n = { area: mine.area, rid: p.routerId, ip: pkt.src, iface: iface.name, state: "INIT", lastHello: this.now, priority: 1 };
         this.ospfNeighbors.set(key, n);
         // Reply quickly so the adjacency forms without waiting a full interval.
         this.dev.schedule(5, () => this.ospfHello());
       }
+      const moved = n.ip !== pkt.src;
       n.lastHello = this.now;
       n.ip = pkt.src;
-      if (seesMe && n.state !== "FULL") {
+      if (!seesMe && n.state === "FULL") {
+        // The peer lost our adjacency. Do not keep forwarding until timeout.
+        n.state = "INIT";
+        this.originateLsa();
+      } else if (seesMe && (n.state !== "FULL" || moved)) {
         n.state = "FULL";
         this.dev.log(`%OSPF-5-ADJCHG: Process ${c.pid}, Nbr ${n.rid} on ${iface.name} from LOADING to FULL, Loading Done`);
         this.originateLsa();
@@ -417,9 +448,10 @@ export class RoutingProcesses {
     if (p.type === "lsu" && p.lsa) {
       const cur = this.lsdb.get(p.lsa.routerId);
       if (p.lsa.routerId === rid) {
-        // Our own old LSA came back: bump sequence so ours wins.
-        if (!cur || p.lsa.seq >= cur.seq) {
-          this.ospfSeq = p.lsa.seq + 1;
+        // A reflected copy with the same sequence is an acknowledgement,
+        // not fresh information. Fighting it causes endless reflooding in a cycle.
+        if (!cur || p.lsa.seq > cur.seq) {
+          this.ospfSeq = Math.max(this.ospfSeq, p.lsa.seq + 1);
           this.originateLsa();
         }
         return;
@@ -440,19 +472,32 @@ export class RoutingProcesses {
     }
   }
 
+  private announceDefault() {
+    return this.cfg().ospf?.defaultOriginate && this.stack.routingTable().some((r) => r.prefix === 0 && r.code !== "O");
+  }
+
   private originateLsa() {
     const c = this.cfg().ospf;
     if (!c) return;
     const rid = this.routerId();
+    const interfaces = this.ospfIfs();
+    // A passive interface remains a stub prefix but cannot be a transit path.
+    for (const [key, n] of this.ospfNeighbors) {
+      const local = interfaces.find(({ iface, area }) => iface.name === n.iface && area === n.area);
+      if (!local || c.passive.includes(n.iface) ||
+          (!local.iface.pointToPoint && !inNetwork(n.ip, local.iface.ip!, local.iface.mask!))) {
+        this.ospfNeighbors.delete(key);
+      }
+    }
     const links: OspfLsa["links"] = [];
-    for (const { iface } of this.ospfIfs()) {
+    for (const { iface } of interfaces) {
       const cost = this.ospfCost(iface);
       links.push({ network: networkOf(iface.ip!, iface.mask!), mask: iface.mask!, cost });
       for (const n of this.ospfNeighbors.values())
         if (n.iface === iface.name && n.state === "FULL") links.push({ network: n.ip, mask: "255.255.255.255", cost, neighbor: n.rid });
     }
-    if (c.defaultOriginate && this.stack.staticRoutes.some((s) => s.mask === "0.0.0.0")) links.push({ network: "0.0.0.0", mask: "0.0.0.0", cost: 1 });
-    const lsa: OspfLsa = { routerId: rid, seq: this.ospfSeq++, area: this.ospfIfs()[0]?.area ?? 0, links };
+    if (this.announceDefault()) links.push({ network: "0.0.0.0", mask: "0.0.0.0", cost: 1 });
+    const lsa: OspfLsa = { routerId: rid, seq: this.ospfSeq++, area: interfaces[0]?.area ?? 0, links };
     this.lsdb.set(rid, lsa);
     this.flood(lsa);
     this.scheduleSpf();
@@ -467,9 +512,13 @@ export class RoutingProcesses {
   }
 
   private spf() {
+    const config = this.cfg().ospf;
+    if (!config) return;
     const rid = this.routerId();
     const dist = new Map<string, number>([[rid, 0]]);
-    const first = new Map<string, OspfNeighbor | undefined>([[rid, undefined]]);
+    // A shortest-path DAG can reach a router via several neighbours, or the
+    // same neighbour via several transit links. Carry *all* unique first hops.
+    const first = new Map<string, Map<string, OspfNeighbor>>();
     const done = new Set<string>();
     for (;;) {
       let u: string | undefined;
@@ -480,50 +529,64 @@ export class RoutingProcesses {
       const lsa = this.lsdb.get(u);
       if (!lsa) continue;
       for (const l of lsa.links) {
-        if (!l.neighbor) continue;
+        if (!l.neighbor || done.has(l.neighbor)) continue;
         const peer = this.lsdb.get(l.neighbor);
-        if (!peer || !peer.links.some((x) => x.neighbor === u)) continue; // two-way check
+        if (!peer || !peer.links.some((x) => x.neighbor === u)) continue;
         const nd = best + l.cost;
-        if (nd < (dist.get(l.neighbor) ?? Infinity)) {
-          dist.set(l.neighbor, nd);
-          if (u === rid) {
-            const nb = [...this.ospfNeighbors.values()].find((n) => n.rid === l.neighbor && n.ip === l.network && n.state === "FULL");
-            first.set(l.neighbor, nb);
-          } else first.set(l.neighbor, first.get(u));
+        const previous = dist.get(l.neighbor) ?? Infinity;
+        if (nd > previous) continue;
+        const hops = nd < previous ? new Map<string, OspfNeighbor>() : first.get(l.neighbor)!;
+        if (u === rid) {
+          const nb = [...this.ospfNeighbors.values()].find((n) => n.rid === l.neighbor && n.ip === l.network && n.state === "FULL");
+          if (!nb) continue;
+          hops.set(nb.iface + "|" + nb.ip, nb);
+        } else {
+          for (const [key, nb] of first.get(u)!) hops.set(key, nb);
+        }
+        dist.set(l.neighbor, nd);
+        first.set(l.neighbor, hops);
+      }
+    }
+    const connected = new Set(this.stack.connectedRoutes().map((r) => r.network + "/" + r.mask));
+    const paths = new Map<string, { cost: number; hops: Map<string, Route> }>();
+    for (const [node, d] of dist) {
+      if (node === rid) continue;
+      for (const l of this.lsdb.get(node)!.links) {
+        const prefix = l.network + "/" + l.mask;
+        if (l.neighbor || connected.has(prefix)) continue;
+        // In this single-area model only default-information originate
+        // creates an external link. E2 advertises metric 1, with SPF distance
+        // to the originating router breaking equal external metric ties.
+        const external = l.mask === "0.0.0.0";
+        const cost = d + l.cost;
+        let group = paths.get(prefix);
+        if (group && group.cost < cost) continue;
+        if (!group || cost < group.cost) {
+          group = { cost, hops: new Map() };
+          paths.set(prefix, group);
+        }
+        for (const [key, nb] of first.get(node)!) {
+          group.hops.set(key, {
+            code: "O", network: l.network, mask: l.mask, prefix: maskToPrefix(l.mask),
+            ad: 110, metric: external ? l.cost : cost, nextHop: nb.ip, iface: nb.iface,
+            ...(external ? { subtype: "E2" as const, candidateDefault: true } : {}),
+          });
         }
       }
     }
-    const connected = this.stack.connectedRoutes();
-    const routes = new Map<string, Route>();
-    for (const [node, d] of dist) {
-      if (node === rid) continue;
-      const nb = first.get(node);
-      if (!nb) continue;
-      const lsa = this.lsdb.get(node)!;
-      for (const l of lsa.links) {
-        if (l.neighbor) continue;
-        if (connected.some((c) => c.network === l.network && c.mask === l.mask)) continue;
-        const key = `${l.network}/${l.mask}`;
-        const metric = d + l.cost;
-        const cur = routes.get(key);
-        if (cur && cur.metric <= metric) continue;
-        routes.set(key, {
-          code: "O",
-          network: l.network,
-          mask: l.mask,
-          prefix: maskToPrefix(l.mask),
-          ad: 110,
-          metric: l.mask === "0.0.0.0" ? 1 : metric + (this.ifCostTo(nb) - this.ifCostTo(nb)),
-          nextHop: nb.ip,
-          iface: nb.iface,
-        });
+    this.ospfCandidates = [];
+    const routeKey = (r: Route) => [r.network, r.mask, r.iface, r.nextHop, r.metric, r.subtype].join("|");
+    const old = new Map((this.stack.dynamic.get("ospf") ?? []).map((r) => [routeKey(r), r.age]));
+    const installed: Route[] = [];
+    for (const { hops } of paths.values()) {
+      const sorted = [...hops.values()].sort(byHop);
+      this.ospfCandidates.push(...sorted);
+      for (const r of sorted.slice(0, config.maximumPaths ?? OSPF_DEFAULT_PATHS)) {
+        r.age = old.get(routeKey(r)) ?? this.now;
+        installed.push(r);
       }
     }
-    this.stack.dynamic.set("ospf", [...routes.values()]);
-  }
-
-  private ifCostTo(_n: OspfNeighbor) {
-    return 0;
+    this.stack.dynamic.set("ospf", installed);
   }
 
   // ---------------------------------------------------------------- EIGRP

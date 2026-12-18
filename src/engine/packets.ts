@@ -1,9 +1,10 @@
+// Modified 2026 by the BTTC teaching team: educational EtherChannel PDUs.
 // Protocol data units. Frames are treated as immutable: devices that change a
 // frame (routers rewriting MACs, decrementing TTL) create a new object.
 
 import type { MAC } from "./addr";
 
-export type EtherType = "arp" | "ipv4" | "stp" | "lldp";
+export type EtherType = "arp" | "ipv4" | "stp" | "lldp" | "channel";
 
 export interface EthernetFrame {
   uid: number; // unique per transmission chain, used to correlate PDUs
@@ -11,7 +12,7 @@ export interface EthernetFrame {
   dst: MAC;
   vlan?: number; // 802.1Q tag, only present on trunk links
   type: EtherType;
-  payload: ArpPacket | Ipv4Packet | Bpdu | LldpPdu;
+  payload: ArpPacket | Ipv4Packet | Bpdu | LldpPdu | ChannelPdu;
 }
 
 export interface ArpPacket {
@@ -160,6 +161,15 @@ export interface Bpdu {
   tcn?: boolean;
 }
 
+/** Teaching model of partner discovery, not a wire encoding of IEEE or Cisco PDUs. */
+export interface ChannelPdu {
+  kind: "channel";
+  protocol: "LACP" | "PAgP";
+  mode: "active" | "passive" | "desirable" | "auto";
+  group: number;
+  response: boolean;
+}
+
 export interface LldpPdu {
   kind: "lldp";
   systemName: string;
@@ -229,6 +239,8 @@ export function protocolOf(f: EthernetFrame): string {
       return "ARP";
     case "bpdu":
       return "STP";
+    case "channel":
+      return p.protocol;
     case "lldp":
       return "LLDP";
     case "ipv4": {
@@ -273,6 +285,8 @@ export const ALL_PROTOCOLS = [
   "EIGRP",
   "STP",
   "LLDP",
+  "LACP",
+  "PAgP",
   "Syslog",
 ] as const;
 
@@ -286,6 +300,8 @@ export function summarize(f: EthernetFrame): string {
         : `${p.senderIp} is at ${p.senderMac}`;
     case "bpdu":
       return `Root ${p.rootId} cost ${p.rootCost}${p.tcn ? " (TCN)" : ""}`;
+    case "channel":
+      return p.protocol + (p.response ? " response " : " hello ") + p.mode + " group " + p.group;
     case "lldp":
       return `${p.systemName} port ${p.portId}`;
     case "ipv4": {
@@ -343,6 +359,12 @@ export function describeLayers(f: EthernetFrame): { layer: string; title: string
         ["Bridge ID", p.bridgeId],
         ["Port ID", String(p.portId)],
       ],
+    });
+  } else if (p.kind === "channel") {
+    out.push({
+      layer: "Layer 2",
+      title: p.protocol + " (simulated)",
+      fields: [["Mode", p.mode], ["Local group", String(p.group)], ["Message", p.response ? "response" : "hello"]],
     });
   } else if (p.kind === "lldp") {
     out.push({

@@ -6,6 +6,11 @@ All notable changes to OpenPacketLab are listed here. The format follows
 
 ## [Unreleased]
 
+### Teaching fork
+- Preserve supported Packet Tracer interfaces and explicit DHCP evidence. Identify unmodeled wireless and firewall boundaries.
+- Simulate equal-cost routing, HSRP elections and link aggregation. Add an isolated teaching runner and per-attempt service observations.
+- See [teaching scope and limits](docs/teaching-engine.md) for reproduction steps and limitations.
+
 ## [0.1.7] - 2026-12-15
 
 ### Added

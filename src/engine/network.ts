@@ -1,3 +1,5 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
+// Modified 2026 by the BTTC teaching team: per-port Auto-MDIX and logical interface guards.
 // Core of the simulator: a discrete-event scheduler, links, ports and the
 // base Device class. Everything runs in simulated milliseconds.
 
@@ -150,6 +152,7 @@ export class Port {
   duplexSetting: DuplexSetting = "auto";
   /** Shared-media ports (hubs) can only run half duplex. */
   halfOnly = false;
+  autoMdix?: boolean;
   /** Largest IP packet the interface accepts, in bytes (`mtu` / `system mtu`). */
   mtu = 1500;
   stats: PortStats = newStats();
@@ -337,8 +340,9 @@ export function cableWorks(c: CableType, a: Port, b: Port): boolean {
   if (!cableFitsPort(c, a) || !cableFitsPort(c, b)) return false;
   if (c === "straight" || c === "crossover") {
     const same = a.device.mdi === b.device.mdi;
-    // Ports with auto-MDIX accept either cable.
-    if (a.device.autoMdix && b.device.autoMdix) return true;
+    // The teaching model enables crossover detection only with auto speed and duplex.
+    const automatic = (p: Port) => (p.autoMdix ?? p.device.autoMdix) && p.speedSetting === "auto" && p.duplexSetting === "auto";
+    if (automatic(a) || automatic(b)) return true;
     return c === "crossover" ? same : !same;
   }
   if (c === "console") return a.media === "console" || b.media === "console";
@@ -542,6 +546,7 @@ export class Network {
 
   connect(a: Port, b: Port, cable: CableType, id = `l${Math.random().toString(36).slice(2, 10)}`): Link {
     if (a.link || b.link) throw new Error("Port already in use");
+    if (!a.device.ports.includes(a) || !b.device.ports.includes(b)) throw new Error("Use physical ports for a cable");
     if (a === b) throw new Error("Cannot connect a port to itself");
     const link = new Link(id, a, b, cable);
     a.link = link;

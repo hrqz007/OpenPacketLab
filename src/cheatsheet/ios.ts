@@ -1,3 +1,4 @@
+// Modified 2026 by the BTTC teaching team: EtherChannel and HSRP simulation scope.
 // Cisco IOS / IOS XE commands for routers and Catalyst switches.
 // Syntax and output follow Cisco's IOS command references; output is trimmed
 // to the lines that matter for learning.
@@ -579,7 +580,7 @@ export const IOS: Entry[] = [
     id: "channel-group", platform: "ios", device: "switch", mode: "if", category: "EtherChannel",
     syntax: "channel-group <n> mode {active|passive|on|desirable|auto}", title: "Bundle ports into an EtherChannel",
     summary: "Adds physical ports to a port-channel using LACP, PAgP, or static mode.",
-    explain: "active/passive are LACP (802.3ad, open standard); desirable/auto are PAgP (Cisco); on forces the bundle with no negotiation. At least one side must be active (or desirable). All member ports need the same speed, duplex, mode and VLANs, so configure them identically first; later changes go on interface port-channel N, which pushes them to the members.",
+    explain: "Use active with active or passive for LACP. For PAgP, pair desirable with desirable or auto. Use on at both ends for a static group. Match local member speeds, duplex, switching mode and VLANs. The simulator models discovery, missed replies and member loss with simplified control frames and timers.",
     example: "SW1(config)# interface range gi0/1 - 2\nSW1(config-if-range)# switchport mode trunk\nSW1(config-if-range)# channel-group 1 mode active",
     output: "Creating a port-channel interface Port-channel 1",
     diagram: D.etherchannel(), sim: true, exam: BOTH, related: ["show-etherchannel-summary", "switchport-mode-trunk"], lessons: ["etherchannel", "high-availability"],
@@ -588,10 +589,10 @@ export const IOS: Entry[] = [
     id: "show-etherchannel-summary", platform: "ios", device: "switch", mode: "user", category: "EtherChannel",
     syntax: "show etherchannel summary", title: "Check EtherChannel bundles",
     summary: "Shows each port-channel, its protocol and member port flags.",
-    explain: "You want SU on the port-channel (Layer 2, in use) and P on each member (bundled). s means suspended (a mismatch), I stand-alone (no LACP partner), D down.",
+    explain: "SU means a Layer 2 port-channel is in use. RU means a routed bundle is in use. P marks a bundled member, s a suspended one and D a down link. Compare both ends. In the simulator, disconnect one member and check whether traffic still crosses the remaining link.",
     example: "SW1# show etherchannel summary",
-    output: "Flags:  D - down        P - bundled in port-channel\n        I - stand-alone s - suspended\n        S - Layer2      U - in use\n\nNumber of channel-groups in use: 1\nGroup  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(SU)         LACP      Gi0/1(P)    Gi0/2(P)",
-    diagram: D.etherchannel(), exam: BOTH, related: ["channel-group"], lessons: ["etherchannel"],
+    output: "Flags: D - down, P - bundled, s - suspended, U - in use, S - Layer 2, R - Layer 3\n\nNumber of channel-groups in use: 1\nGroup  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(SU)         LACP      Gi0/1(P)    Gi0/2(P)",
+    diagram: D.etherchannel(), sim: true, exam: BOTH, related: ["channel-group"], lessons: ["etherchannel"],
   },
 
   // ------------------------------------------------------------ Port security
@@ -771,11 +772,11 @@ export const IOS: Entry[] = [
   {
     id: "standby", platform: "ios", device: "both", mode: "if", category: "Routing",
     syntax: "standby <group> ip <virtual-ip>  ·  standby <group> priority <n>  ·  standby <group> preempt", title: "HSRP first-hop redundancy",
-    summary: "Two routers share a virtual gateway IP; if the active one fails, the standby takes over.",
-    explain: "Hosts point their default gateway at the virtual IP. Highest priority (default 100) becomes active; preempt lets it take back the role after recovering. VRRP (vrrp 1 ip …) is the open-standard equivalent. show standby brief checks it.",
-    example: "R1(config)# interface g0/0\nR1(config-if)# standby 1 ip 192.168.1.254\nR1(config-if)# standby 1 priority 110\nR1(config-if)# standby 1 preempt",
+    summary: "Routers or multilayer switches share a virtual gateway IP. The standby can take over if the active gateway fails.",
+    explain: "Hosts use the virtual IP as their gateway. A higher priority wins an election. Preemption lets a higher-priority device reclaim the active role. Check both peers with show standby brief. The simulator models HSRP groups, versions 1 and 2, priority, preemption, whole-second timers and interface tracking. Authentication and millisecond timers are unsupported.",
+    example: "R1(config)# interface g0/0\nR1(config-if)# standby 1 ip 192.168.1.254\nR1(config-if)# standby 1 priority 110\nR1(config-if)# standby 1 preempt\nR1(config-if)# standby 1 timers 3 10\nR1(config-if)# standby 1 track g0/1 20\nR1(config-if)# end\nR1# show standby brief",
     diagram: D.topo([{ id: "a", kind: "router", label: "R1 active", x: 25, y: 20, sub: ".1 · prio 110", tone: "green" }, { id: "b", kind: "router", label: "R2 standby", x: 75, y: 20, sub: ".2 · prio 100" }, { id: "v", kind: "box", label: "virtual 192.168.1.254", x: 50, y: 52, tone: "purple" }, { id: "h", kind: "pc", label: "Hosts", x: 50, y: 88, sub: "gw .254" }], [{ a: "a", b: "v", tone: "green" }, { a: "b", b: "v", dashed: true }, { a: "v", b: "h", tone: "green" }], "HSRP and VRRP give hosts a gateway address that survives the failure of one router.", 100),
-    exam: BOTH, related: ["show-ip-route"], lessons: ["fhrp", "high-availability"],
+    sim: true, exam: BOTH, related: ["show-ip-route"], lessons: ["fhrp", "high-availability"],
   },
 
   // ------------------------------------------------------------ IPv6

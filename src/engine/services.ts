@@ -1,3 +1,4 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // Application services shared by servers and network devices: DHCP server and
 // relay, DNS server and resolver, HTTP server.
 
@@ -44,6 +45,13 @@ export class DhcpServer {
     this.offered.clear();
   }
 
+  expire() {
+    const now=this.stack.now;
+    for (const [mac,b] of this.bindings) if (b.expires <= now) this.bindings.delete(mac);
+    // Pending offers reserve an address only during the selection window.
+    for (const [mac,o] of this.offered) if (o.time + 60000 <= now) this.offered.delete(mac);
+  }
+
   private isExcluded(ip: string): boolean {
     const n = ipToInt(ip);
     return this.excluded.some((e) => n >= ipToInt(e.from) && n <= ipToInt(e.to));
@@ -87,6 +95,7 @@ export class DhcpServer {
   /** Handles a DHCP message that arrived on UDP/67. Returns true if handled. */
   handle(iface: L3If, pkt: Ipv4Packet, msg: DhcpMessage): boolean {
     if (!this.enabled) return false;
+    this.expire();
     if (msg.type !== "discover" && msg.type !== "request" && msg.type !== "release") return false;
     const anchor = msg.relayIp ?? iface.ip;
     if (!anchor) return false;
@@ -123,14 +132,14 @@ export class DhcpServer {
       return true;
     }
     // request
-    if (msg.serverIp && msg.serverIp !== iface.ip && !msg.relayIp) {
+    if (msg.serverIp && !this.stack.isLocalIp(msg.serverIp)) {
       this.offered.delete(msg.clientMac); // client chose another server
       return true;
     }
     const want = msg.requestedIp;
     const offer = this.offered.get(msg.clientMac);
     const ip = want && (offer?.ip === want || this.bindings.get(msg.clientMac)?.ip === want) ? want : this.allocate(pool, msg.clientMac, want);
-    if (!ip || (want && ip !== want && !inNetwork(want, pool.network, pool.mask))) {
+    if (!ip || (want && ip !== want) || !inNetwork(ip, pool.network, pool.mask)) {
       reply("nak");
       return true;
     }

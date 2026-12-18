@@ -1,3 +1,4 @@
+// Modified by BTTC Network Teaching Team (2026) for independent teaching simulations.
 // IOS-style command line session for routers and switches.
 
 import { isValidIp, isValidMask, macDotted, normalizeMac, wildcardToMask, maskToPrefix, networkOf } from "../addr";
@@ -485,6 +486,7 @@ export class CliSession {
     }
     const sw = this.sw!;
     if (/^Vlan\d+$/.test(name)) return Number(name.slice(4)) >= 1 && Number(name.slice(4)) <= 4094;
+    if (/^Port-channel([1-9]|[1-3][0-9]|4[0-8])$/.test(name)) return true;
     const p = sw.port(name);
     return !!p && p.media !== "console";
   }
@@ -614,7 +616,9 @@ export class CliSession {
         return;
       }
       const only = a.if ? this.dev.port(this.canonicalIf(a.if)) : undefined;
-      for (const p of this.dev.ports) if (!only || p === only) p.stats = newStats(this.dev.net?.time ?? 0);
+      if (a.if && !only) return this.write("% Invalid interface\n");
+      const ports = this.sw ? [...this.sw.ports, ...this.sw.channels.values()] : this.dev.ports;
+      for (const p of ports) if (!only || p === only) p.stats = newStats(this.dev.net?.time ?? 0);
       if (!a.if) for (const acl of Object.values((this.dev as Router | Switch).cfg.acls)) for (const e of acl.entries) e.matches = 0;
     } });
     d({ modes: ["priv"], syntax: ["clock set <t:line>"], help: { clock: "Manage the system clock" }, run: (a) => {
@@ -657,11 +661,20 @@ export class CliSession {
       const r = this.dev as Router | Switch;
       return r.stack.routingTable().filter((x) => x.code === "R" || x.code === "C").map((x) => `${x.network}/${x.prefix}    ${x.code === "C" ? "directly connected, " + x.iface : `[${x.metric}] via ${x.nextHop}, ${x.iface}`}`).join("\n");
     });
+    S(["standby brief", "standby"], () => {
+      const r = (this.router ?? this.sw!).standby.rows();
+      const notes = (this.router ?? this.sw!).standby.diagnostics().map(t => [t.name,t.group,t.issue].join(" "));
+      return ["Interface Grp Pri P State Active Standby Virtual IP", ...r.map(t =>
+        [t.name,t.group,t.priority,t.preempt ? "P" : "-",t.role,t.active === t.ip ? "local" : t.active ?? "unknown",
+          t.standby === t.ip ? "local" : t.standby ?? "unknown",t.vip].join(" ")), ...notes].join("\n");
+    }, () => isR() || !!this.sw?.layer3);
     S(["ip dhcp binding"], () => show.showDhcpBinding(this.dev as Router | Switch));
     S(["ip dhcp pool"], () => {
-      const pools = isR() ? this.router!.cfg.dhcpPools : [];
-      return pools.map((p) => `Pool ${p.name} :\n Utilization mark (high/low)    : 100 / 0\n Subnet size (first/next)       : 0 / 0\n Total addresses                : ${2 ** (32 - maskToPrefix(p.mask)) - 2}\n Leased addresses               : ${[...this.router!.dhcpServer.bindings.values()].filter((b) => b.pool === p.name).length}\n Excluded addresses             : ${this.router!.cfg.dhcpExcluded.length}\n Pending event                  : none`).join("\n\n");
-    }, isR);
+      const dhcpDevice = this.router ?? this.sw!;
+      dhcpDevice.dhcpServer.expire();
+      const pools = dhcpDevice.cfg.dhcpPools;
+      return pools.map((p) => `Pool ${p.name} :\n Utilization mark (high/low)    : 100 / 0\n Subnet size (first/next)       : 0 / 0\n Total addresses                : ${2 ** (32 - maskToPrefix(p.mask)) - 2}\n Leased addresses               : ${[...dhcpDevice.dhcpServer.bindings.values()].filter((b) => b.pool === p.name).length}\n Excluded addresses             : ${dhcpDevice.cfg.dhcpExcluded.length}\n Pending event                  : none`).join("\n\n");
+    }, () => isR() || !!this.sw?.layer3);
     S(["ip nat translations", "ip nat translation"], () => show.showNat(this.router!), isR);
     S("ip nat statistics", () => {
       const r = this.router!;
@@ -675,6 +688,7 @@ export class CliSession {
     S(["interfaces status"], () => show.showInterfacesStatus(this.sw!), isSw);
     S(["interfaces counters errors", "interfaces counters"], () => show.showCountersErrors(this.dev), isSw);
     S(["system mtu"], () => `Global Ethernet MTU is ${this.sw!.cfg.mtu ?? 1500} bytes.`, isSw);
+    S("etherchannel summary", () => show.showEtherChannelSummary(this.sw!), isSw);
     S(["spanning-tree", "spanning-tree vlan <v:num:1-4094>"], () => show.showSpanningTree(this.sw!), isSw);
     S(["port-security", "port-security interface <if:if>"], (a) => show.showPortSecurity(this.sw!, a.if ? this.canonicalIf(a.if) : undefined), isSw);
     S(["port-security address"], () => {
@@ -757,6 +771,10 @@ export class CliSession {
         if (/^loopback/i.test(name) && !r.cfg.interfaces[name]) this.dev.log(`%LINK-5-CHANGED: Interface ${name}, changed state to up`);
       } else {
         const sw = this.sw!;
+        if (name.startsWith("Port-channel")) {
+          sw.portCfg(name);
+          sw.applyConfig();
+        }
         if (/^Vlan\d+$/.test(name)) {
           const v = Number(name.slice(4));
           if (!sw.cfg.svis[v]) {
@@ -775,6 +793,14 @@ export class CliSession {
         if (r && (name.includes(".") || /^Loopback/i.test(name))) {
           delete r.cfg.interfaces[name];
           r.applyConfig();
+        } else if (this.sw && /^Port-channel\d+$/.test(name)) {
+          const sw = this.sw;
+          for (const p of sw.channels.get(Number(name.slice(12)))?.members ?? []) {
+            delete sw.portCfg(p).channelGroup;
+            delete sw.portCfg(p).channelMode;
+          }
+          delete sw.cfg.ports[name];
+          this.commit();
         } else if (this.sw && /^Vlan\d+$/.test(name)) {
           delete this.sw.cfg.svis[Number(name.slice(4))];
           this.sw.applyConfig();
@@ -785,7 +811,7 @@ export class CliSession {
     } });
     d({ modes: ["config", ...IF_MODES], syntax: "interface range <spec:line>", help: { range: "interface range command" }, run: (a) => {
       const list = this.parseRange(a.spec);
-      if (!list || !list.length) return this.write("% Invalid input detected.\n");
+      if (!list || !list.length || list.some(n => n.startsWith("Port-channel") && !this.sw?.port(n))) return this.write("% Invalid input detected.\n");
       this.mode = "range";
       this.ctx = { ifaces: list };
     } });
@@ -795,6 +821,31 @@ export class CliSession {
       for (const n of this.ctx.ifaces) fn(n);
       this.commit();
     };
+    const standbyConfig = (n: string) => {
+      const cfg = (this.router ?? this.sw!).cfg;
+      cfg.standby ??= {};
+      return cfg.standby[n] ??= { version: 1, groups: {} };
+    };
+    const canStandby = () => isR() || !!this.sw?.layer3;
+    d({modes:IF_MODES, syntax:"standby version <v:num:1-2>", no:true, run:(a,neg)=>forIfs(n=>{
+      standbyConfig(n).version = !neg && a.v === "2" ? 2 : 1;
+    })},canStandby);
+    const groupOptions = ["ip <vip:ip>", "priority <prio:num:0-255>", "preempt",
+      "timers <hello:num:1-254> <hold:num:2-255>", "track <track:if>", "track <track:if> <decrement:num:1-255>"];
+    d({modes:IF_MODES, syntax:groupOptions.flatMap(x=>["standby <gid:num:0-4095> "+x, "standby "+x]), no:true,
+      run:(a,neg)=>forIfs(n=>{
+        const c = standbyConfig(n), id = Number(a.gid ?? 0);
+        if (id > 255 && c.version === 1) return this.write("% Invalid version 1 group\n");
+        const g = c.groups[id] ??= {};
+        if (a.vip) g.ip = neg ? undefined : a.vip;
+        else if (a.prio) g.priority = neg ? undefined : Number(a.prio);
+        else if (a.track) g.track = neg ? undefined : {iface:this.canonicalIf(a.track),decrement:Number(a.decrement ?? 10)};
+        else if (a.hello) {
+          if (+a.hold <= +a.hello) return this.write("% Invalid hold time\n");
+          g.hello = neg ? undefined : +a.hello;
+          g.hold = neg ? undefined : +a.hold;
+        } else g.preempt = !neg;
+      })},canStandby);
     d({ modes: IF_MODES, syntax: "shutdown", no: true, help: { shutdown: "Shutdown the selected interface" }, run: (_a, neg) => forIfs((n) => {
       const r = this.router;
       if (r) r.ifCfg(n).shutdown = !neg;
@@ -876,7 +927,12 @@ export class CliSession {
     }) });
     d({ modes: IF_MODES, syntax: ["ip ospf hello-interval <n:num:1-65535>", "ip ospf dead-interval <n:num:1-65535>", "ip ospf priority <n:num:0-255>", "ip ospf authentication <x:line>", "ip ospf message-digest-key <x:line>"], no: true, hidden: true, run: () => {} });
     d({ modes: IF_MODES, syntax: ["ip proxy-arp", "ip redirects", "ip unreachables", "ip route-cache", "ip directed-broadcast", "ip mtu <n:num:68-1500>", "ip tcp adjust-mss <n:num:500-1460>"], no: true, hidden: true, run: () => {} });
-    d({ modes: IF_MODES, syntax: ["speed {10|100|1000|auto}", "duplex {full|half|auto}", "mdix auto", "negotiation auto", "cdp enable", "keepalive <n:num:0-32767>", "load-interval <n:num:30-600>"], no: true, help: { speed: "Configure speed operation.", duplex: "Configure duplex operation." }, run: (a, neg) => forIfs((n) => {
+    d({ modes: IF_MODES, syntax: "mdix auto", no: true, run: (_a, neg) => forIfs(n => {
+      const port = this.dev.port(n);
+      if (!this.sw || !port || port.media !== "copper" || n.startsWith("Port-channel")) throw new Error("Invalid input detected: requires a copper switch interface");
+      this.sw.portCfg(n).autoMdix = !neg;
+    }) }, isSw);
+    d({ modes: IF_MODES, syntax: ["speed {10|100|1000|auto}", "duplex {full|half|auto}", "negotiation auto", "cdp enable", "keepalive <n:num:0-32767>", "load-interval <n:num:30-600>"], no: true, help: { speed: "Configure speed operation.", duplex: "Configure duplex operation." }, run: (a, neg) => forIfs((n) => {
       const sw = this.sw;
       const lit = a._lit;
       if (!lit || /^(Vlan|Loopback|Serial|Tunnel)/.test(n) || n.includes(".")) return;
@@ -938,7 +994,12 @@ export class CliSession {
     const portsOnly = (fn: (c: SwitchPortConfig, name: string) => void) =>
       forIfs((n) => {
         if (/^Vlan/.test(n)) throw new Error("Invalid input detected: not a switchport");
-        fn(this.sw!.portCfg(n), n);
+        const sw = this.sw!, cfg = sw.portCfg(n);
+        fn(cfg, n);
+        if (n.startsWith("Port-channel")) {
+          cfg.channelInherited = false;
+          for (const m of sw.channels.get(Number(n.slice(12)))?.members ?? []) fn(sw.portCfg(m), m.name);
+        }
       });
     d({ modes: IF_MODES, syntax: "switchport mode {access|trunk}", no: true, help: { switchport: "Set switching mode characteristics", mode: "Set trunking mode of the interface", access: "Set trunking mode to ACCESS unconditionally", trunk: "Set trunking mode to TRUNK unconditionally" }, run: (_a, neg) => portsOnly((c) => {
       c.mode = neg ? "dynamic" : (this.lastLit("access", "trunk") as "access" | "trunk");
@@ -998,7 +1059,19 @@ export class CliSession {
     } }, isSw);
     d({ modes: IF_MODES, syntax: ["spanning-tree bpduguard enable", "spanning-tree bpduguard disable"], no: true, help: { bpduguard: "Don't accept BPDUs on this interface" }, run: (_a, neg) => portsOnly((c) => (c.bpduguard = !neg && this.lastLit("enable", "disable") === "enable")) }, isSw);
     d({ modes: IF_MODES, syntax: ["spanning-tree cost <c:num:1-200000000>", "spanning-tree vlan <v:vlans> cost <c:num:1-200000000>"], no: true, run: (a, neg) => portsOnly((c) => (c.stpCost = neg ? undefined : Number(a.c))) }, isSw);
-    d({ modes: IF_MODES, syntax: ["channel-group <g:num:1-48> mode {active|passive|on|auto|desirable}"], no: true, help: { "channel-group": "Etherchannel/port bundling configuration" }, run: (a, neg) => portsOnly((c) => (c.channelGroup = neg ? undefined : Number(a.g))) }, isSw);
+    d({ modes: IF_MODES, syntax: ["channel-group <g:num:1-48> mode {active|passive|on|auto|desirable}", "channel-group <g:num:1-48>", "channel-group"], no: true, help: { "channel-group": "EtherChannel member configuration" }, run: (a, neg) => portsOnly((c, name) => {
+      if (name.startsWith("Port-channel")) throw new Error("Invalid input detected: a channel cannot be a member");
+      if (neg) {
+        if (!a.g || c.channelGroup === Number(a.g)) {
+          delete c.channelGroup;
+          delete c.channelMode;
+        }
+      } else {
+        if (!a.g || !a._lit) throw new Error("Incomplete command: specify channel group and mode");
+        c.channelGroup = Number(a.g);
+        c.channelMode = a._lit as SwitchPortConfig["channelMode"];
+      }
+    }) }, isSw);
 
     // ------------------------------------------------------- global routing
     d({ modes: ["config"], syntax: ["ip route <net:ip> <mask:mask> <hop:ip>", "ip route <net:ip> <mask:mask> <hop:ip> <ad:num:1-255>", "ip route <net:ip> <mask:mask> <if:if>", "ip route <net:ip> <mask:mask> <if:if> <ad:num:1-255>", "ip route <net:ip> <mask:mask> <if:if> <hop:ip>"], no: true, help: { route: "Establish static routes" }, run: (a, neg) => {
@@ -1128,11 +1201,23 @@ export class CliSession {
       if (this.ctx.proto === "ospf") R().ospf!.refBandwidth = neg ? 100 : Number(a.bw);
       this.commit();
     } });
-    d({ modes: ["router"], syntax: ["log-adjacency-changes", "maximum-paths <n:num:1-16>", "distance <n:num:1-255>", "timers basic <x:line>", "variance <n:num:1-128>", "area <x:line>"], no: true, hidden: true, run: () => {} });
+    d({ modes: ["router"], syntax: ["maximum-paths", "maximum-paths <n:num:1-16>"], no: true, help: { "maximum-paths": "Maximum equal-cost paths to install" }, run: (a, neg) => {
+      if (!neg && !a.n) return this.write("% Incomplete command.\n");
+      const c = R();
+      const process = this.ctx.proto === "ospf" ? c.ospf : this.ctx.proto === "rip" ? c.rip : undefined;
+      if (!process) return this.write("% Maximum paths supported for OSPF and RIP only.\n");
+      process.maximumPaths = neg ? undefined : Number(a.n);
+      this.commit();
+    } });
+    d({ modes: ["router"], syntax: ["log-adjacency-changes", "distance <n:num:1-255>", "timers basic <x:line>", "variance <n:num:1-128>", "area <x:line>"], no: true, hidden: true, run: () => {} });
 
     // ------------------------------------------------------------ DHCP
+    d({ modes: ["config"], syntax: "service dhcp", no: true, run: (_a, neg) => {
+      (this.router ?? this.sw!).cfg.serviceDhcp = !neg;
+      this.commit();
+    } }, routerOk);
     d({ modes: ["config"], syntax: "ip dhcp pool <name:word>", no: true, help: { dhcp: "Configure DHCP server and relay parameters", pool: "Configure DHCP address pools" }, run: (a, neg) => {
-      const r = this.router!;
+      const r = (this.router ?? this.sw!);
       if (neg) {
         r.cfg.dhcpPools = r.cfg.dhcpPools.filter((p) => p.name !== a.name);
         return this.commit();
@@ -1141,15 +1226,15 @@ export class CliSession {
       this.mode = "dhcp";
       this.ctx = { ifaces: [], pool: a.name };
       this.commit();
-    } }, isR);
+    } }, routerOk);
     d({ modes: ["config"], syntax: ["ip dhcp excluded-address <a:ip>", "ip dhcp excluded-address <a:ip> <b:ip>"], no: true, help: { "excluded-address": "Prevent DHCP from assigning certain addresses" }, run: (a, neg) => {
-      const r = this.router!;
+      const r = (this.router ?? this.sw!);
       const e = { from: a.a, to: a.b ?? a.a };
       r.cfg.dhcpExcluded = r.cfg.dhcpExcluded.filter((x) => !(x.from === e.from && x.to === e.to));
       if (!neg) r.cfg.dhcpExcluded.push(e);
       this.commit();
-    } }, isR);
-    const pool = () => this.router!.cfg.dhcpPools.find((p) => p.name === this.ctx.pool)!;
+    } }, routerOk);
+    const pool = () => (this.router ?? this.sw!).cfg.dhcpPools.find((p) => p.name === this.ctx.pool)!;
     d({ modes: ["dhcp"], syntax: ["network <net:ip> <mask:mask>", "network <net:ip> /<len:num:0-32>"], no: true, help: { network: "Network number and mask" }, run: (a, neg) => {
       const p = pool();
       p.network = neg ? "" : networkOf(a.net, a.mask);
@@ -1559,6 +1644,7 @@ const SHOW_HELP: Record<string, string> = {
   vlan: "VTP VLAN status",
   trunk: "Show interface trunk information",
   status: "Show interface line status",
+  etherchannel: "EtherChannel information",
   "spanning-tree": "Spanning tree topology",
   "port-security": "Show secure port information",
   ssh: "Information on SSH",
