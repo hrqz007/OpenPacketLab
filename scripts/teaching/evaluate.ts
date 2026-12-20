@@ -12,6 +12,7 @@ import { installAsaDhcp } from "../../src/interop/asaDhcp";
 import type { Route } from "../../src/engine/ipstack";
 import { observeDhcpRelays, runServices } from "./probes";
 import { ospfObservations } from "./ospf";
+import { accessStudy } from "./access";
 
 const row = (r: Route) => ({
   code: r.code,
@@ -36,7 +37,8 @@ export async function simulate(input: Buffer, assume: boolean | "restore" = fals
 }
 
 /** Only for a dedicated offline worker. The host must validate and de-identify the result before use. */
-export function simulateXml(xml: string, assume: boolean | "restore" = false, coldArp = false) {
+export function simulateXml(xml: string, assume: boolean | "restore" = false, coldArp = false,
+  withoutPat?: { device: string; deadline: number }) {
   if (xml.length > 40 * 1024 * 1024 || /<!DOCTYPE|<!ENTITY/i.test(xml)) throw Error("format");
   const root = parseXml(xml);
   const scene = child(child(root, "PACKETTRACER5") ?? root.children[0], "NETWORK");
@@ -44,11 +46,37 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
     links = kids(child(scene, "LINKS"), "LINK").length;
   if (!devices || devices > 512 || links > 512) throw Error("size");
   const { project, report } = convertPacketTracerXml(xml, "Teaching copy", { tryAmbiguousDhcp: assume });
+  // Snapshot before starting any DHCP, NAT, fault or service traffic. A failed
+  // optional scenario must never invalidate the ordinary saved observations.
+  // A startup-only map may refer to an entirely different, earlier design.
+  const inspect = {radius: false, vpn: false};
+  if (!assume && !coldArp && !withoutPat) {
+    for (const d of kids(child(scene, "DEVICES"), "DEVICE")) {
+      for (const line of kids(child(child(d, "ENGINE"), "RUNNINGCONFIG"), "LINE")) {
+        if (/^\s*aaa\s+authentication\s+login\s+\S+\s+.*\bgroup\s+radius\b/i.test(line.text)) inspect.radius = true;
+        if (/^\s*crypto\s+(?:dynamic-)?map\s+/i.test(line.text)) inspect.vpn = true;
+      }
+    }
+  }
+  const clean = inspect.radius || inspect.vpn ? structuredClone(project) : undefined;
   const { net } = loadProject(project);
   // Attach the restricted relay data path before the first DHCP event.
   const asaDhcp = installAsaDhcp(net, scene);
   const relays = observeDhcpRelays(net);
   const all = [...net.devices.values()];
+  // A fresh load has no sessions. Change only one overload rule in this
+  // private copy. Keep interface roles and the ACL for the same path test.
+  if (withoutPat) {
+    const candidates = all.filter((d): d is Router => d instanceof Router &&
+      !!(d.cfg.nat.rules.length || d.cfg.nat.statics.length));
+    const r = candidates[0];
+    if (assume || coldArp || candidates.length !== 1 || r.id !== withoutPat.device ||
+        r.cfg.nat.rules.length !== 1 || !r.cfg.nat.rules[0].overload ||
+        r.cfg.nat.statics.length || r.natTable.length ||
+        Object.values(r.cfg.interfaces).filter(i => i.nat === "outside").length !== 1)
+      throw Error("ambiguous PAT");
+    r.cfg.nat.rules = [];
+  }
   const clients = all.filter((d): d is Host => d instanceof Host && d.ipConfig.mode === "dhcp");
   const l3 = all.filter((d): d is Router | Switch => d instanceof Router || (d instanceof Switch && d.layer3));
   // Optional sensitivity experiment: discard (instead of buffering) packets while
@@ -66,7 +94,12 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
   const times = [];
   const limit = 250000;
   for (const t of [45000, 120000, 180000, 240000]) {
-    events += net.runUntil(t, limit - events);
+    if (withoutPat) {
+      while (net.time < t && events < limit) {
+        if (Date.now() >= withoutPat.deadline) throw Error("PAT budget");
+        events += net.runUntil(Math.min(t, net.time + 10000), Math.min(limit - events, 2000));
+      }
+    } else events += net.runUntil(t, limit - events);
     const snap = read(),
       signature = JSON.stringify(snap);
     times.push({
@@ -114,7 +147,7 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
   );
   const inferred = new Map(report.dhcpCandidates.flatMap(({ device, evidence }) => evidence ? [[device, evidence] as const] : []));
   if (truncated) relays.stop();
-  const services = truncated ? null : runServices(net, inferred, relays);
+  const services = truncated ? null : runServices(net, inferred, relays, withoutPat?.deadline);
   const bindings = all.flatMap((d) =>
     (d instanceof Switch || d instanceof Host || d instanceof Router || d instanceof ImportBoundary) && d.dhcpServer?.enabled
       ? [...d.dhcpServer.bindings.values()].filter((b) => b.expires > net.time).map((b) => ({ server: d.id, ip: b.ip }))
@@ -128,12 +161,25 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
     hsrp: /^standby /i, channels: /^(?:channel-group|channel-protocol|lacp|pagp) /i, dhcp: /^ip dhcp /i, nat: /^ip nat /i,
     ospf: /^(?:(?:ip |router )?ospf |(?:network .* area |maximum-paths |auto-cost |default-information originate))/i,
   };
+  // Only bounded counts leave the simulation. Do not copy rejected CLI or its arguments.
+  const coverage = { cefOff: report.dormant?.cefOff ?? 0, pvstIdle: report.dormant?.pvstIdle ?? 0,
+    identity: 0, vpn: 0, telephony: 0, platform: 0, ospfv3: 0, qos: 0, other: 0 };
+  const phones = new Set(report.unsupportedCommands.filter(c => /^(?:telephony-service|ephone(?:-dn)? )/i.test(c.command)).map(c => c.device));
+  for (const {device,command} of report.unsupportedCommands) {
+    if (/^(?:username|aaa|radius-server)\s/i.test(command)) coverage.identity++;
+    else if (/^(?:crypto |encr |authentication |group |key |pool |netmask |set |reverse-route\b|match address |ip local pool )/i.test(command)) coverage.vpn++;
+    else if (phones.has(device) && /^(?:telephony-service|max-ephones |max-dn |ip source-address |auto assign |ephone(?:-dn)? |number |device-security-mode |type |button |mac-address )/i.test(command)) coverage.telephony++;
+    else if (/^(?:license udi |no profinet\b)/i.test(command)) coverage.platform++;
+    else if (/^ipv6 ospf /i.test(command)) coverage.ospfv3++;
+    else if (/^(?:mls qos|class-map |match access-group |policy-map |class )/i.test(command)) coverage.qos++;
+    else coverage.other++;
+  }
   const rejected = Object.fromEntries(
     Object.entries(topics).map(([name, re]) => [name, report.unsupportedCommands.filter((c) => re.test(c.command)).length]),
   );
   return {
     schema: "opl-teaching/1",
-    profile: assume === "restore" ? "restore" : assume ? "hypothesis" : coldArp ? "cold-arp" : "saved",
+    profile: withoutPat ? "without-pat" : assume === "restore" ? "restore" : assume ? "hypothesis" : coldArp ? "cold-arp" : "saved",
     officialRuntime: false,
     gradeAllowed: false,
     source: {
@@ -154,6 +200,7 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
       inferredDhcp: [...inferred.keys()],
       rejected,
       unsupported: report.unsupportedCommands.length,
+      coverage,
       modelMdix: report.notes.filter((n) => n.includes("Auto-MDIX")).length,
     },
     clock: { times, stable, truncated, events, serviceEndMs: Math.floor(net.time) },
@@ -162,6 +209,7 @@ export function simulateXml(xml: string, assume: boolean | "restore" = false, co
     ospf,
     hsrp,
     standbyIssues,
+    access: clean ? accessStudy(xml, clean, report.physicalPorts, stable, inspect) : undefined,
     channels,
     services,
     bindings,

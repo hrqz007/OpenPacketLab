@@ -91,12 +91,33 @@ async def run_lab(pkt: bytes):
 
 ## 检查与许可
 
-运行 `npm run check`、`npm test`、`npm run build` 和 `npm run teaching:build`。仓库只提供合成测试。真实课堂项目和命令摘录保留在教师本地。
+运行 `npm run check`、`npm test`、`npm run build`、`npm run teaching:build` 和 `npm run teaching:browser`。仓库只提供合成测试。真实课堂项目和命令摘录保留在教师本地。
 
-继承的 OpenPacketLab 文件遵循 Apache-2.0 与上游 NOTICE。探针与对应测试从网络问辩适配，见 [MITNC-1.0 许可](../scripts/teaching/PROBES-LICENSE)。
+继承的 OpenPacketLab 文件遵循 Apache-2.0 与上游 NOTICE。课程团队独立编写的教学探针、DHCP 监听模块与对应测试按文件头所示的 [MITNC-1.0 许可](../scripts/teaching/PROBES-LICENSE) 提供。分发浏览器模块时一并保留 LICENSE、NOTICE 和 PROBES-LICENSE。
 
 Copyright (c) 2026 包头师范学院-人工智能科研虚拟教研室、计算机网络课程教学团队
 
 ## 网络问辩浏览器模块
 
-执行 npm run teaching:browser 生成 .teaching-build/opl.js，输出 runTeachingLab(xml, profile)。仅在可终止的浏览器工作线程内调用，宿主先校验工程及数量上限。saved 和 restore 两次都新建网络并重置种子，完成后恢复随机函数。返回值含私有地址，不可原样存储或提交给 AI。网络问辩会在本机转换代号、限制样本数量再校验字段，失败时保留静态材料。模块不需要服务器传输工程或启动官方软件。
+执行 `npm run teaching:browser` 生成 `.teaching-build/opl.js`。仅在可终止的浏览器工作线程内调用。宿主先校验工程和数量上限，再将已经解码的工程 XML 交给模块。每项实验都在独立的仿真副本中进行，原工程保持不变。
+
+| 接口 | 用途 | 如何解读 |
+| --- | --- | --- |
+| `runTeachingLab(xml, "saved")` | 按保存的配置建立基线 | 先检查 `clock.stable` 和 `clock.truncated`。`restore` 单独用于对照推断的 DHCP 设置。 |
+| `runTeachingPat(xml, saved)` | 在副本中撤掉单条出口地址复用规则 | 比较同一对终端的 ICMP 和 HTTP 回包。撤掉转换后仍能收到回包，说明该样本还存在其他可达条件。 |
+| `runTeachingFaults(xml)` | 自动抽样检查上联中断和恢复 | `faultScope` 标明样本和覆盖范围。没有合适样本时不能判定冗余有效。 |
+| `runDesignFault(xml, request)` | 隔离指定设备或链路，复测业务 | 分开查看原有故障、中断时新增的损失和恢复结果。`partial` 或 `unsupported` 需要补充验证。 |
+| `runTeachingRepair(xml, trial)` | 在副本里执行限定范围内的配置并复测 | 只有目标通过且原来成功的抽测业务没有退化时才返回 `passed: true`。结果仅覆盖抽测路径。 |
+
+### 避免混用不同工程的证据
+
+```js
+const saved = runTeachingLab(xml, "saved");
+const pat = runTeachingPat(xml, saved);
+```
+
+PAT 对照必须在同一个工作线程中传入同一份 XML 和原始 `saved` 返回对象。换工程、复制对象、改用 `restore` 或证据不足时返回 `undefined`。即使路由表相同，外部服务器的默认网关也可能不同，混用会误判回程故障。
+
+`access` 中的认证与 VPN 结果只表示教学模型覆盖的配置条件、模拟路径和样本。无法据此宣称实际设备已完成认证、协商或加密。
+
+原始结果含私有地址。宿主应在本地转换设备代号、限制样本数量并校验字段，禁止将原始工程和结果直接提交给 AI。结束实验后释放基线对象并终止工作线程。仿真失败时保留静态材料，不能将缺少测试结果解释为配置失败。

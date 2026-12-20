@@ -18,10 +18,10 @@ export type AsaDhcpObservation = {
 
 type Endpoint = { ip: string; mask: string };
 type Zone = { port: Port; address: Endpoint; name: string; security: number };
-type Rule = { permit: boolean; source: Endpoint; destination: Endpoint };
+type Rule = { permit: boolean; source: Endpoint; destination: Endpoint; dstPort?: number };
 
-// ASA uses subnet masks, not IOS wildcard masks. Only traffic between DHCP
-// relay and server (UDP 67 to 67) will ever reach this policy.
+// ASA uses subnet masks, not IOS wildcard masks. A restricted packet selector
+// admits only the specific educational probe on this isolated network.
 function endpoint(words: string[]): Endpoint | undefined {
   const ip = words.shift();
   if (ip === "any" || ip === "any4") return { ip: "0.0.0.0", mask: "0.0.0.0" };
@@ -37,23 +37,37 @@ function usable(ip: string, subnet: Endpoint) {
     && ip !== networkOf(subnet.ip, subnet.mask) && ip !== broadcastOf(subnet.ip, subnet.mask);
 }
 
-function addRule(acls: Map<string, Rule[]>, line: string) {
+type EchoFilter = { data: Set<string>; denied: Set<string> };
+
+function addRule(acls: Map<string, Rule[]>, line: string, radius: boolean, echo: boolean) {
   const [, name, kind, action, protocol, ...rest] = line.split(" ");
   if (kind === "remark") return true;
   if (kind !== "extended" || !["permit", "deny"].includes(action)) return false;
   const rules = acls.get(name) ?? [];
   acls.set(name, rules);
-  if (protocol === "icmp" || protocol === "tcp") return true;
-  if (protocol !== "udp" && protocol !== "ip") return false;
+  if (protocol === "tcp" || protocol === (echo ? "udp" : "icmp")) return true;
+  if (protocol !== (echo ? "icmp" : "udp") && protocol !== "ip") return false;
   const source = endpoint(rest);
   const destination = endpoint(rest);
   if (!source || !destination) return false;
-  if (rest.length && (protocol !== "udp" || !/^eq (?:bootps|67)$/.test(rest.join(" ")))) return false;
-  rules.push({ permit: action === "permit", source, destination });
+  const dstPort = rest[1] === "bootps" ? 67 : Number(rest[1]);
+  if (rest.length && (protocol !== "udp" || rest.length !== 2 || rest[0] !== "eq" ||
+    !/^(?:bootps|\d{1,5})$/.test(rest[1]) || dstPort < 1 || dstPort > 65535 ||
+    (!radius && dstPort !== 67))) return false;
+  rules.push({ permit: action === "permit", source, destination, dstPort: rest.length ? dstPort : undefined });
   return true;
 }
 
-function install(device: ImportBoundary, config: string[], obs: AsaDhcpObservation) {
+function install(device: ImportBoundary, config: string[], obs: AsaDhcpObservation, markers?: ReadonlySet<string>, echo?: EchoFilter) {
+  function admitted(frame: EthernetFrame) {
+    const ip = frame.payload;
+    if (echo) return ip.kind === "ipv4" && ip.protocol === "icmp" && ip.payload.kind === "icmp"
+      && (ip.payload.type === "echo-request" || ip.payload.type === "echo-reply")
+      && !!ip.payload.echoData && echo.data.has(ip.payload.echoData);
+    if (!markers) return isRelay(frame);
+    return ip.kind === "ipv4" && ip.protocol === "udp" && ip.payload.kind === "udp" &&
+      ip.payload.data.kind === "raw" && markers.has(ip.payload.data.text);
+  }
   const ports = new Map<string, string>();
   const interfaces = new Map<string, { name?: string; security?: number; address?: Endpoint }>();
   const disabled = new Set<string>();
@@ -95,7 +109,7 @@ function install(device: ImportBoundary, config: string[], obs: AsaDhcpObservati
       }
     }
     if (key === "access-list") {
-      if (!addRule(acls, line)) { obs.reason = "acl"; return; }
+      if (!addRule(acls, line, !!markers, !!echo)) { obs.reason = "acl"; return; }
     } else if (/^access-group \S+ in interface \S+$/.test(line)) {
       if (bindings.has(b)) { obs.reason = "acl"; return; }
       bindings.set(b, value);
@@ -137,7 +151,7 @@ function install(device: ImportBoundary, config: string[], obs: AsaDhcpObservati
     ...address, name, mac: port.mac, isUp: () => port.isUp,
     output(frame: EthernetFrame) {
       if (frame.payload.kind === "ipv4") {
-        if (!isRelay(frame) || !port.isUp) return;
+        if (!admitted(frame) || !port.isUp) return;
         obs.forwarded++;
       }
       device.send(port, frame);
@@ -147,9 +161,15 @@ function install(device: ImportBoundary, config: string[], obs: AsaDhcpObservati
   stack.staticRoutes = routes;
   stack.hooks.filter = (direction, iface, pkt) => {
     if (direction === "out") return true;
+    if (pkt.payload.kind !== (echo ? "icmp" : "udp")) return false;
+    const dstPort = pkt.payload.kind === "udp" ? pkt.payload.dstPort : undefined;
     const rule = acls.get(bindings.get(iface.name)!)!.find(r =>
+      (r.dstPort === undefined || r.dstPort === dstPort) &&
       inNetwork(pkt.src, r.source.ip, r.source.mask) && inNetwork(pkt.dst, r.destination.ip, r.destination.mask));
-    if (!rule?.permit) obs.denied++;
+    if (!rule?.permit) {
+      obs.denied++;
+      if (echo && pkt.payload.kind === "icmp" && pkt.payload.echoData) echo.denied.add(pkt.payload.echoData);
+    }
     return !!rule?.permit;
   };
   // This is per-instance state on a disposable teaching copy. Keep the
@@ -159,13 +179,13 @@ function install(device: ImportBoundary, config: string[], obs: AsaDhcpObservati
     const iface = l3[zones.findIndex(z => z.port === port)];
     if (!iface?.isUp() || frame.vlan !== undefined) return boundary(port, frame);
     if (frame.payload.kind === "arp") return stack.receive(iface, frame);
-    if (frame.payload.kind !== "ipv4" || !isRelay(frame)) return boundary(port, frame);
+    if (frame.payload.kind !== "ipv4" || !admitted(frame)) return boundary(port, frame);
     const path = stack.lookup(frame.payload.dst);
     if (!path || path.iface === iface || stack.isLocalIp(frame.payload.dst)) return boundary(port, frame);
     stack.receive(iface, frame);
   };
   obs.status = "modeled";
-  obs.reason = "relay-only";
+  if (!markers && !echo) obs.reason = "relay-only";
 }
 
 function isRelay(frame: EthernetFrame) {
@@ -188,4 +208,37 @@ export function installAsaDhcp(net: Network, scene?: XNode): AsaDhcpObservation[
     install(device, kids(child(e, "RUNNINGCONFIG"), "LINE").map(l => l.text), obs);
   });
   return results;
+}
+
+/** Isolated RADIUS study only. Keep explicit policies in BOTH directions,
+ * even for replies. No general transit data path, NAT or implicit pinholes.
+ * The caller must discard the network after use. */
+export function installAsaRadius(net: Network, scene: XNode, markers: ReadonlySet<string>) {
+  const modeled = new Set<string>();
+  kids(child(scene, "DEVICES"), "DEVICE").forEach((d, i) => {
+    const e = child(d, "ENGINE");
+    if (textAt(e, "TYPE").toLowerCase() !== "asa") return;
+    const device = net.devices.get("pt" + i);
+    if (!(device instanceof ImportBoundary) || device.kind !== "firewall") return;
+    const obs: AsaDhcpObservation = { device: device.id, status: "unsupported", reason: "configuration", forwarded: 0, denied: 0 };
+    install(device, kids(child(e, "RUNNINGCONFIG"), "LINE").map(l => l.text), obs, markers);
+    if (obs.status === "modeled") modeled.add(device.id);
+  });
+  return modeled;
+}
+
+/** Only in an isolated VPN copy, after saved DHCP observations have settled.
+ * A tag authorizes an observation, never an ACL override. Both directions
+ * traverse the actual two-port firewall forwarding table and ingress rules. */
+export function installAsaVpn(net: Network, scene: XNode): EchoFilter {
+  const echo: EchoFilter = { data: new Set(), denied: new Set() };
+  kids(child(scene, "DEVICES"), "DEVICE").forEach((d, i) => {
+    const e = child(d, "ENGINE");
+    if (textAt(e, "TYPE").toLowerCase() !== "asa") return;
+    const device = net.devices.get("pt" + i);
+    if (!(device instanceof ImportBoundary) || device.kind !== "firewall") return;
+    const obs: AsaDhcpObservation = { device: device.id, status: "unsupported", reason: "configuration", forwarded: 0, denied: 0 };
+    install(device, kids(child(e, "RUNNINGCONFIG"), "LINE").map(l => l.text), obs, undefined, echo);
+  });
+  return echo;
 }

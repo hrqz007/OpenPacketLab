@@ -44,6 +44,8 @@ export interface IcmpMessage {
   code: number; // dest-unreachable: 0 net, 1 host, 3 port, 13 admin prohibited
   ident: number;
   seq: number;
+  /** Synthetic echo data (hex) for isolated teaching path checks only. */
+  echoData?: string;
   /** Echo data length in bytes (ping -l / size). Defaults to 32. */
   size?: number;
   /** Don't Fragment bit set by the sender (ping -f / df-bit). */
@@ -89,6 +91,8 @@ export interface DhcpMessage {
   router?: string;
   dns?: string;
   domain?: string;
+  /** DHCP option 150: ordered IPv4 addresses, not a TFTP transfer result. */
+  tftpServers?: string[];
   lease?: number;
   relayIp?: string; // giaddr
 }

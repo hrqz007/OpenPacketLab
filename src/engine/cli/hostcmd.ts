@@ -203,6 +203,8 @@ export class HostPrompt {
     if (all) {
       lines.push(`   DHCP Server.....................: ${h.dhcp.lease?.server ?? "0.0.0.0"}`);
       lines.push(`   DNS Servers.....................: ${a.dns || "0.0.0.0"}`);
+      const tftp = h.dhcp.lease?.tftpServers;
+      if (tftp?.length) lines.push(`   TFTP Servers (DHCP option 150)..: ${tftp.join(", ")}`);
     }
     if (!h.nic.isUp) lines.push("", "   Media State.....................: Media disconnected");
     if (dup) lines.push("", `   Windows has detected an IP address conflict. Another device (${macDashed(h.ipConflict!.mac)}) is using ${a.ip}.`);

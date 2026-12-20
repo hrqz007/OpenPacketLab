@@ -90,7 +90,10 @@ it("does not override an explicit shutdown or leak rejected interface commands",
     [],
   );
   expect((net.devices.get("pt0") as Router).ifCfg("GigabitEthernet0/0")).toMatchObject({ ip: "10.0.0.1", shutdown: true });
-  expect(report.unsupportedCommands.length).toBeGreaterThan(0);
+  expect(report.unsupportedCommands).toEqual([]);
+  const svi = (net.devices.get("pt0") as Router).stack.ifByName("Vlan1");
+  expect(svi).toBeDefined();
+  expect(svi?.isUp()).toBe(false);
 });
 it.each(["AccessPoint", "WirelessRouter", "ASA"])("keeps the wired %s boundary without manufacturing a bridge", (kind) => {
   const { net, report } = load([sw, dev(kind, "")], [link(0, "FastEthernet0/2", 1, "Port 0")]);

@@ -6,13 +6,16 @@ import { Host } from "../../src/engine/devices/host";
 import { Router } from "../../src/engine/devices/router";
 import { Switch } from "../../src/engine/devices/switch";
 import { ImportBoundary } from "../../src/engine/devices/boundary";
-import { isValidIp } from "../../src/engine/addr";
+import { isValidIp, networkOf } from "../../src/engine/addr";
 
 // Advance a few simulated milliseconds at a time. Bound both the event count
 // (including background protocols) and elapsed wall time for looping networks.
 class Budget {
   private remaining = 40_000;
-  private end = Date.now() + 1800;
+  private end: number;
+  constructor(deadline = Infinity) {
+    this.end = Math.min(Date.now() + 1800, deadline);
+  }
   get limited() {
     return this.remaining <= 0 || Date.now() >= this.end;
   }
@@ -162,76 +165,101 @@ function dhcpChecks(net: Network, hosts: Host[], budget: Budget, inferred: Infer
 
 type Target = { id: string; ip: string; http: boolean };
 type Pair = { source: Host; target: Target };
+const maxProbes = 12;
+
+function privateIp(ip?: string) {
+  return valid(ip) && /^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
+}
+
+// This only nominates a possible lab boundary. Documentation prefixes are
+// common on the ISP side of a lab. Never synthesize a public destination.
+function externalIp(ip?: string) {
+  return valid(ip) && !privateIp(ip) && parseInt(ip, 10) < 224 && !/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip);
+}
+
+// A dry match (without counters) is only for stratifying samples. In
+// particular an ACL miss is a reason to test that source, not to omit it.
+function matchesIcmp(r: Router, src: string, dst: string) {
+  return r.cfg.nat.statics.some((s) => !s.proto && s.inside === src) ||
+    r.cfg.nat.rules.some((rule) =>
+      r.acl.matches(rule.acl, {
+        kind: "ipv4", id: 0, src, dst, ttl: 32, protocol: "icmp",
+        payload: { kind: "icmp", type: "echo-request", code: 0, ident: 1, seq: 1 },
+      }),
+    );
+}
 
 // Only choose destinations already present in this OPL project. A peer on
 // the outside link is a last-resort ICMP target, never an Internet simulation.
-function selectPair(net: Network, r: Router, hosts: Host[], budget: Budget, tried: Host[]): Pair | undefined {
+function selectPairs(net: Network, r: Router, hosts: Host[], budget: Budget, configured: boolean, groups: Map<string, string>): Pair[] {
   const inside: Host[] = [];
   const outside: Target[] = [];
   const uncertain: Host[] = [];
+  const side = (ip: string) => {
+    const hop = r.stack.lookup(ip);
+    if (!hop) return "unknown";
+    if (configured) return r.cfg.interfaces[hop.iface.name]?.nat;
+    if (privateIp(ip) && privateIp(hop.iface.ip) && hop.route.prefix > 0) return "inside";
+    if (externalIp(ip) && externalIp(hop.iface.ip)) return "outside";
+  };
   for (const h of hosts) {
-    if (budget.limited) return;
+    if (budget.limited) return [];
+    if (groups.get(h.id) !== groups.get(r.id)) continue;
     if (!h.powered || !h.nic.isUp || !valid(h.active.ip) || h.ipConflict || (h.ipConfig.mode === "dhcp" && !leased(h))) continue;
-    const hop = r.stack.lookup(h.active.ip);
-    const role = hop && r.cfg.interfaces[hop.iface.name]?.nat;
+    const role = side(h.active.ip);
     if (role === "outside") {
       outside.push({
         id: h.id,
         ip: h.active.ip,
         http: !!h.services?.http.enabled,
       });
-    } else if (valid(h.active.gateway) && !tried.some((t) => t === h || t.active.ip === h.active.ip)) {
+    } else if (valid(h.active.gateway)) {
       if (role === "inside") inside.push(h);
-      else if (!hop) uncertain.push(h);
+      else if (configured && role === "unknown") uncertain.push(h);
     }
   }
-  outside.sort((a, b) => Number(b.http) - Number(a.http));
+  outside.sort((a, b) => Number(externalIp(b.ip)) - Number(externalIp(a.ip)) || Number(b.http) - Number(a.http));
   if (!outside.length) {
     for (const other of net.devices.values()) {
-      if (other === r || !(other instanceof Router) || !other.powered || budget.limited) continue;
+      if (other === r || !(other instanceof Router) || !other.powered || budget.limited || groups.get(other.id) !== groups.get(r.id)) continue;
       for (const i of other.stack.activeIfs()) {
         if (!valid(i.ip)) continue;
         const hop = r.stack.lookup(i.ip);
-        if (hop?.route.code === "C" && r.cfg.interfaces[hop.iface.name]?.nat === "outside") {
+        if (hop?.route.code === "C" && side(i.ip) === "outside") {
           outside.push({ id: other.id, ip: i.ip, http: false });
         }
       }
     }
   }
-  for (const target of outside.slice(0, 4)) {
-    // Favor a relevant ACL source; this dry match neither increments counters
-    // nor serves as evidence. Only the observed packets below can do that.
-    // Prefer another access network over repeating the same failing gateway.
-    // A retry needs an inside route. Do not manufacture a second "inside"
-    // from a host that only matches an ACL and has no return route.
-    const reused = (h: Host) => Number(tried.some((t) => t.active.gateway === h.active.gateway));
-    const options = [...inside, ...(tried.length ? [] : uncertain)]
-      .filter((h) => h.active.ip !== target.ip && h.stack.lookup(target.ip)?.nextHop === h.active.gateway)
-      .sort((a, b) => reused(a) - reused(b));
-    const preferred = options.find(
-      (h) =>
-        r.cfg.nat.statics.some((s) => !s.proto && s.inside === h.active.ip) ||
-        r.cfg.nat.rules.some((rule) =>
-          r.acl.matches(rule.acl, {
-            kind: "ipv4",
-            id: 0,
-            src: h.active.ip,
-            dst: target.ip,
-            ttl: 32,
-            protocol: "icmp",
-            payload: {
-              kind: "icmp",
-              type: "echo-request",
-              code: 0,
-              ident: 1,
-              seq: 1,
-            },
-          }),
-        ),
-    );
-    const source = preferred ?? options.find((h) => inside.includes(h));
-    if (source) return { source, target };
+  const targets = outside.slice(0, 4);
+  const choices: (Pair & { subnet: string; match: boolean })[] = [];
+  const seen = new Set<string>();
+  for (const source of inside.length ? inside : uncertain) {
+    if (budget.limited) return [];
+    const { ip, mask, gateway } = source.active;
+    if (seen.has(ip)) continue;
+    const target = targets.find((t) => t.ip !== ip && source.stack.lookup(t.ip)?.nextHop === gateway);
+    if (!target) continue;
+    const match = matchesIcmp(r, ip, target.ip);
+    if (!inside.length && !match) continue;
+    seen.add(ip);
+    choices.push({ source, target, subnet: networkOf(ip, mask) + "/" + mask, match });
+    if (!inside.length) break; // At most one ACL-matched source without a return route.
   }
+  const first = choices.find((c) => c.match) ?? choices[0];
+  if (!first) return [];
+  const samples = [first];
+  const contrast = choices.find((c) => c.match !== first.match && c.subnet !== first.subnet) ??
+    choices.find((c) => c.match !== first.match);
+  if (contrast) samples.push(contrast);
+  const sampled = new Set(samples.map((c) => c.subnet));
+  for (const c of choices) {
+    if (samples.length >= maxProbes) break;
+    if (sampled.has(c.subnet)) continue;
+    sampled.add(c.subnet);
+    samples.push(c);
+  }
+  return samples;
 }
 
 function probe(net: Network, r: Router, { source, target }: Pair, budget: Budget, protocol: "icmp" | "http", attempt: number) {
@@ -369,7 +397,7 @@ function probe(net: Network, r: Router, { source, target }: Pair, budget: Budget
     to,
     reply,
     code,
-    traversed,
+    traversed: protocol === "icmp" && reply ? echoes.some((e) => e.reply && e.traversed) : traversed,
     translated,
     echoes,
     before,
@@ -379,54 +407,63 @@ function probe(net: Network, r: Router, { source, target }: Pair, budget: Budget
   };
 }
 
-export function runServices(net: Network, inferred: InferredClients = new Map(), relays = observeDhcpRelays(net)) {
-  const budget = new Budget();
+export function runServices(net: Network, inferred: InferredClients = new Map(), relays = observeDhcpRelays(net), deadline?: number) {
+  const budget = new Budget(deadline);
   const hosts = [...net.devices.values()].filter((d): d is Host => d instanceof Host);
   const dhcp = dhcpChecks(net, hosts, budget, inferred, relays);
-  const routers = [...net.devices.values()].filter(
-    (d): d is Router =>
-      d instanceof Router &&
-      (!!d.cfg.nat.rules.length || !!d.cfg.nat.statics.length || Object.values(d.cfg.interfaces).some((i) => i.nat)),
-  );
+  const groups = components(net, true);
+  const routers = [...net.devices.values()].filter((d): d is Router => d instanceof Router);
+  const explicit = (r: Router) => !!r.cfg.nat.rules.length || !!r.cfg.nat.statics.length || Object.values(r.cfg.interfaces).some((i) => i.nat);
+  const known = new Set(routers.filter(explicit));
+  const plans: { router: Router; pairs: Pair[] }[] = [];
   const probes: ReturnType<typeof probe>[] = [];
   const skipped: string[] = [];
   const reasons: { device: string; reason: string }[] = [];
-  for (const r of routers) {
+  const skipRouter = (r: Router, reason: string) => {
+    skipped.push(r.id);
+    reasons.push({ device: r.id, reason });
+  };
+  for (const r of [...known, ...routers.filter((d) => !known.has(d))]) {
     const active = r.stack.activeIfs();
+    const configured = known.has(r);
+    if (!configured && !(active.some((i) => privateIp(i.ip)) && active.some((i) => externalIp(i.ip)))) continue;
     const available = (role: string) => active.some((i) => r.cfg.interfaces[i.name]?.nat === role);
     const skip =
-      budget.limited || probes.length >= 6
+      budget.limited || plans.length >= maxProbes
         ? "budget"
         : !r.powered
           ? "powered_off"
-          : !available("outside")
+          : configured && !available("outside")
             ? "no_active_outside"
-            : !available("inside")
+            : configured && !available("inside")
               ? "no_active_inside"
               : "";
-    const tried: Host[] = [];
-    while (!skip && tried.length < 3 && probes.length < 6 && !budget.limited) {
-      const pair = selectPair(net, r, hosts, budget, tried);
-      if (!pair || budget.limited) break;
-      tried.push(pair.source);
-      const icmp = probe(net, r, pair, budget, "icmp", tried.length);
-      probes.push(icmp);
-      const http =
-        pair.target.http && !budget.limited && probes.length < 6 ? probe(net, r, pair, budget, "http", tried.length) : undefined;
-      if (http) probes.push(http);
-      if (icmp.status === "translated_reply" || http?.status === "translated_reply") break;
+    const pairs = skip ? [] : selectPairs(net, r, hosts, budget, configured, groups);
+    if (pairs.length) plans.push({ router: r, pairs });
+    else if (configured || budget.limited || skip === "budget") skipRouter(r, budget.limited ? "budget" : skip || "no_endpoint_pair");
+  }
+  const candidates = plans.length + skipped.length;
+  // Interleave exits. One successful service on one source is not evidence
+  // for the other networks, and a reply alone doesn't prove translation.
+  for (let index = 0; index < maxProbes; index++) {
+    for (const [slot, { router, pairs }] of plans.entries()) {
+      const pair = pairs[index];
+      if (!pair) continue;
+      if (budget.limited || probes.length >= maxProbes) {
+        if (!index) skipRouter(router, "budget");
+        continue;
+      }
+      probes.push(probe(net, router, pair, budget, "icmp", index + 1));
+      const reserve = index === 0 ? plans.length - slot - 1 : 0; // At least one ICMP sample per exit.
+      if (pair.target.http && !budget.limited && probes.length + reserve < maxProbes) {
+        probes.push(probe(net, router, pair, budget, "http", index + 1));
+      }
     }
-    if (!tried.length) {
-      skipped.push(r.id);
-      reasons.push({
-        device: r.id,
-        reason: budget.limited ? "budget" : skip || "no_endpoint_pair",
-      });
-    }
+    if (budget.limited || probes.length >= maxProbes) break;
   }
   return {
     dhcp,
-    nat: { routers: routers.length, probes, skipped, reasons },
+    nat: { routers: candidates, probes, skipped, reasons },
     limited: budget.limited || reasons.some((x) => x.reason === "budget"),
   };
 }

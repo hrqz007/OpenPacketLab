@@ -18,7 +18,7 @@
 </script>
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { prefs } from "../prefs.svelte";
   import { app } from "../state.svelte";
   import { layout } from "../layout.svelte";
@@ -67,17 +67,20 @@
     input?.focus({ preventScroll: true });
   }
 
-  function submit(line: string) {
+  function submit(line: string, fromPaste = false) {
     app.termOp(session, "input", line);
-    typed = "";
-    caret = 0;
+    // A queued line must not discard the unsubmitted tail of a paste.
+    if (!fromPaste) {
+      typed = "";
+      caret = 0;
+    }
     histIdx = -1;
     text = session.buffer;
     queueMicrotask(scrollDown);
   }
 
   function drain() {
-    while (queue.length && !session.busy) submit(queue.shift()!);
+    while (queue.length && !session.busy) submit(queue.shift()!, true);
   }
 
   function onKey(e: KeyboardEvent) {
@@ -146,17 +149,22 @@
     requestAnimationFrame(() => (caret = input?.selectionStart ?? typed.length));
   }
 
-  function onPaste(e: ClipboardEvent) {
+  async function onPaste(e: ClipboardEvent) {
     const data = e.clipboardData?.getData("text") ?? "";
-    if (!data.includes("\n")) return;
+    if (!/[\r\n]/.test(data)) return;
     e.preventDefault();
-    const lines = data.replace(/\r/g, "").split("\n");
+    // Read the live selection: the painted caret can lag a mouse or keyboard selection.
+    const start = input.selectionStart ?? caret;
+    const end = input.selectionEnd ?? start;
+    const lines = data.split(/\r\n?|\n/);
     const last = lines.pop() ?? "";
-    lines[0] = typed.slice(0, caret) + lines[0];
-    queue.push(...lines);
-    typed = last;
+    lines[0] = typed.slice(0, start) + lines[0];
+    for (const line of lines) queue.push(line);
+    typed = last + typed.slice(end);
     caret = last.length;
     drain();
+    await tick();
+    input?.setSelectionRange(caret, caret);
   }
 
   // Touch keyboards have no Tab, arrows or Ctrl, and many send "?" without a

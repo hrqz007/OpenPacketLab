@@ -13,11 +13,13 @@ import { RoutingProcesses, type RoutingConfig, type OspfInterfaceSettings, defau
 import { DhcpServer, type DhcpPool, relayDhcp, relayDhcpReply } from "../services";
 import { AclEngine, type AclConfig } from "./acl";
 import { CHANNEL_PERIOD, ChannelPort, type ChannelMode } from "./channel";
+import { DhcpSnooping, type SnoopingConfig } from "./dhcpSnooping";
 
 export interface SwitchPortConfig extends OspfInterfaceSettings {
   mode: "access" | "trunk" | "dynamic";
   accessVlan: number;
   voiceVlan?: number;
+  dhcpSnoopingTrust?: boolean;
   nativeVlan: number;
   allowed: number[] | "all";
   shutdown: boolean;
@@ -51,6 +53,8 @@ export interface SwitchPortConfig extends OspfInterfaceSettings {
 export interface SviConfig extends OspfInterfaceSettings {
   ip?: string;
   mask?: string;
+  /** Explicit interface address. Does not replace the chassis or STP bridge ID. */
+  mac?: MAC;
   shutdown: boolean;
   description: string;
   helpers: string[];
@@ -69,6 +73,7 @@ export interface SwitchConfig extends DeviceConfig {
   dhcpExcluded: { from: string; to: string }[];
   standby?: StandbyConfig;
   serviceDhcp?: boolean;
+  dhcpSnooping?: SnoopingConfig;
   hostname: string;
   ios: IosCommon;
   vlans: Record<number, string>;
@@ -151,6 +156,7 @@ export class Switch extends IosDevice {
   routing: RoutingProcesses;
   standby: Standby;
   dhcpServer: DhcpServer;
+  readonly snooping = new DhcpSnooping();
   acl: AclEngine;
   private sviIfs = new Map<number, L3If>();
   private routedIfs = new Map<string, L3If>();
@@ -158,19 +164,34 @@ export class Switch extends IosDevice {
   helloTime = 2000;
   maxAge = 20000;
 
-  constructor(id: string, hostname: string, layer3 = false, portCount = 24) {
+  // Optional chassis attachment. Reuse the bridge, CAM and STP engines,
+  // but terminate SVI traffic on the owning router's IP stack.
+  private static readonly modules = new WeakMap<Port, Switch>();
+  private embedded?: { stack: IpStack; standby: Standby };
+  static fabricFor(port: Port) {
+    return port.device instanceof Switch ? port.device : Switch.modules.get(port);
+  }
+
+  constructor(id: string, hostname: string, layer3 = false, portCount = 24,
+      module?: { ports: Port[]; stack: IpStack; standby: Standby }) {
     super(id, hostname);
     this.layer3 = layer3;
     this.kind = layer3 ? "l3switch" : "switch";
     this.model = layer3 ? "Multilayer Switch 24G" : "Access Switch 24";
-    if (layer3) {
+    if (module) {
+      this.embedded = module;
+      for (const port of module.ports) {
+        this.ports.push(port);
+        Switch.modules.set(port, this);
+      }
+    } else if (layer3) {
       for (let i = 1; i <= portCount; i++) this.ports.push(new Port(this, `GigabitEthernet1/0/${i}`, `Gi1/0/${i}`, "copper", 1000));
       for (let i = 1; i <= 4; i++) this.ports.push(new Port(this, `GigabitEthernet1/1/${i}`, `Gi1/1/${i}`, "fiber", 1000));
     } else {
       for (let i = 1; i <= portCount; i++) this.ports.push(new Port(this, `FastEthernet0/${i}`, `Fa0/${i}`, "copper", 100));
       for (let i = 1; i <= 2; i++) this.ports.push(new Port(this, `GigabitEthernet0/${i}`, `Gi0/${i}`, "copper", 1000));
     }
-    this.ports.push(new Port(this, "Console", "Con0", "console", 0));
+    if (!module) this.ports.push(new Port(this, "Console", "Con0", "console", 0));
     this.cfg = this.defaultConfig();
     this.stack = new IpStack(this, false, () => this.l3Interfaces());
     this.stack.dropOnArpMiss = false;
@@ -333,8 +354,9 @@ export class Switch extends IosDevice {
     if (c.mode === "dynamic") {
       // Dynamic ports become trunks when the peer is a switch with a trunk port.
       const peer = p.peer;
-      if (peer && peer.device instanceof Switch) {
-        const pc = peer.device.portCfg(peer);
+      const neighbor = peer && Switch.fabricFor(peer);
+      if (peer && neighbor) {
+        const pc = neighbor.portCfg(peer);
         if (pc.mode === "trunk") return "trunk";
       }
       return "access";
@@ -392,13 +414,14 @@ export class Switch extends IosDevice {
     this.dhcpServer.excluded = this.cfg.dhcpExcluded;
     this.dhcpServer.enabled = this.layer3 && this.cfg.serviceDhcp !== false;
     this.configureChannels();
+    this.snooping.configure(this);
     this.stack.forwarding = this.layer3 && this.cfg.ipRouting;
     this.stack.defaultGateway = !this.stack.forwarding && this.cfg.defaultGateway && isValidIp(this.cfg.defaultGateway) ? this.cfg.defaultGateway : undefined;
     this.stack.staticRoutes = this.layer3 ? this.cfg.routes : [];
     this.routing.apply();
   }
 
-  private sviMac(vlan: number): MAC {
+  sviBaseMac(vlan: number): MAC {
     let m = this.sviMacs.get(vlan);
     if (!m) {
       const base = this.ports[0].mac.split(":");
@@ -433,7 +456,9 @@ export class Switch extends IosDevice {
             const s = self.cfg.svis[vlan];
             return s && isValidMask(s.mask) ? s.mask : undefined;
           },
-          mac: this.sviMac(vlan),
+          get mac() {
+            return self.cfg.svis[vlan]?.mac ?? self.sviBaseMac(vlan);
+          },
           isUp: () => this.sviUp(vlan),
           output: (f) => this.sviOutput(vlan, f),
         };
@@ -546,15 +571,18 @@ export class Switch extends IosDevice {
       if (!prev || prev.type === "dynamic") this.macTable.set(key, { port, time: this.net?.time ?? 0, type: "dynamic" });
     }
     if (state === "learning") return;
+    const reason = this.snooping.inspect(vlan, port.name, !!c.dhcpSnoopingTrust, frame, this.net?.time ?? 0);
+    if (reason) return this.drop(frame, reason);
     const inner: EthernetFrame = frame.vlan !== undefined ? { ...frame, vlan: undefined } : frame;
     // To the switch itself?
-    const svi = this.sviIfs.get(vlan);
-    const toSelf = svi && (frame.dst === svi.mac || this.standby.accepts(svi, frame.dst) || this.ports.some((p) => p.mac === frame.dst));
+    const svi = this.cfg.svis[vlan] && this.sviIfs.get(vlan);
+    const owner = this.embedded ?? this;
+    const toSelf = svi && (frame.dst === svi.mac || owner.standby.accepts(svi, frame.dst) || this.ports.some((p) => p.mac === frame.dst));
     if (toSelf) {
-      if (svi.isUp()) this.stack.receive(svi, { ...inner, dst: svi.mac });
+      if (svi.isUp()) owner.stack.receive(svi, { ...inner, dst: svi.mac });
       return;
     }
-    if (isBroadcastOrMulticast(frame.dst) && svi && svi.isUp()) this.stack.receive(svi, inner);
+    if (isBroadcastOrMulticast(frame.dst) && svi && svi.isUp()) owner.stack.receive(svi, inner);
     this.forwardInVlan(vlan, inner, port);
   }
 
@@ -593,6 +621,7 @@ export class Switch extends IosDevice {
   }
 
   private sviOutput(vlan: number, frame: EthernetFrame) {
+    this.snooping.inspect(vlan, "Vlan" + vlan, true, frame, this.net?.time ?? 0);
     this.forwardInVlan(vlan, frame);
   }
 
@@ -638,7 +667,7 @@ export class Switch extends IosDevice {
   // cannot send BPDUs and keep the physical port's ordinary transition timer.
   private interSwitch(p: Port) {
     const peer = p.peer?.device;
-    return peer instanceof Switch || peer?.kind === "hub";
+    return (!!p.peer && !!Switch.fabricFor(p.peer)) || peer?.kind === "hub";
   }
 
   private instances() {
@@ -822,7 +851,7 @@ export class Switch extends IosDevice {
   // --- lifecycle --------------------------------------------------------------
 
   override start() {
-    super.start();
+    if (!this.embedded) super.start();
     this.refreshChannels();
     this.scheduleChannels();
     for (const p of this.stpPorts()) {
@@ -835,8 +864,10 @@ export class Switch extends IosDevice {
       this.recomputeStp();
       this.sendBpdus();
     });
-    this.routing.start();
-    this.standby.start();
+    if (!this.embedded) {
+      this.routing.start();
+      this.standby.start();
+    }
   }
 
   override stop() {
@@ -854,15 +885,17 @@ export class Switch extends IosDevice {
     this.stack.reset();
     this.standby.stop();
     this.dhcpServer.reset();
+    this.snooping.reset();
     this.routing.stop();
   }
 
   override onLinkChange(port: Port) {
-    super.onLinkChange(port);
+    if (!this.embedded) super.onLinkChange(port);
     if (port.media === "console") return;
     const group = this.portCfg(port).channelGroup;
     if (group) this.refreshChannels();
     if (!port.isUp) {
+      this.snooping.forgetPort(port.name);
       for (const [k, e] of this.macTable) if (e.port === port && e.type === "dynamic") this.macTable.delete(k);
       for (const tree of [this.stp, ...this.vlanTrees.values()]) {
         const info = tree.get(port);
@@ -891,6 +924,7 @@ export class Switch extends IosDevice {
   }
 
   loadRunning(cfg: DeviceConfig) {
+    this.snooping.reset();
     for (const po of this.channels.values()) po.reset();
     const base = this.defaultConfig();
     const c = cfg as Partial<SwitchConfig>;
@@ -903,12 +937,14 @@ export class Switch extends IosDevice {
     for (const [k, v] of Object.entries(c.ports ?? {})) this.cfg.ports[k] = { ...defaultPortConfig(), ...v, security: { ...defaultPortConfig().security, ...(v.security ?? {}) } };
     if (c.ios) this.ios = { ...defaultIos(), ...structuredClone(c.ios) };
     if (c.macs) for (const p of this.ports) if (c.macs[p.name]) p.mac = c.macs[p.name];
+    this.sviMacs.clear();
     this.sviIfs.clear();
     this.routedIfs.clear();
     this.applyConfig();
   }
 
   factoryReset() {
+    this.snooping.reset();
     this.cfg = { ...this.defaultConfig(), copperUplinks: this.cfg.copperUplinks, fastEthernetPorts: this.cfg.fastEthernetPorts };
     this.ios = defaultIos();
     this.hostname = this.layer3 ? "Switch" : "Switch";

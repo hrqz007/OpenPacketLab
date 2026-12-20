@@ -144,6 +144,8 @@ export const LINK_FAULTS: Record<LinkFault, { label: string; description: string
 };
 
 export class Port {
+  /** EtherSwitch ports have the opposite role to the routed ports on the same chassis. */
+  mdi?: MdiRole;
   link?: Link;
   adminUp = true;
   description = "";
@@ -339,7 +341,7 @@ export function cableFitsPort(c: CableType, p: Port): boolean {
 export function cableWorks(c: CableType, a: Port, b: Port): boolean {
   if (!cableFitsPort(c, a) || !cableFitsPort(c, b)) return false;
   if (c === "straight" || c === "crossover") {
-    const same = a.device.mdi === b.device.mdi;
+    const same = (a.mdi ?? a.device.mdi) === (b.mdi ?? b.device.mdi);
     // The teaching model enables crossover detection only with auto speed and duplex.
     const automatic = (p: Port) => (p.autoMdix ?? p.device.autoMdix) && p.speedSetting === "auto" && p.duplexSetting === "auto";
     if (automatic(a) || automatic(b)) return true;
@@ -365,7 +367,7 @@ export function autoCable(a: Port, b: Port): CableType | null {
     case "wireless":
       return "wireless";
     default:
-      return a.device.mdi === b.device.mdi ? "crossover" : "straight";
+      return (a.mdi ?? a.device.mdi) === (b.mdi ?? b.device.mdi) ? "crossover" : "straight";
   }
 }
 

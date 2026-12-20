@@ -119,6 +119,8 @@ export interface StackHooks {
   preRoute?(iface: L3If, pkt: Ipv4Packet): Ipv4Packet;
   /** Translate a packet after routing decision (NAT inside→outside). */
   postRoute?(inIface: L3If | null, outIface: L3If, pkt: Ipv4Packet): Ipv4Packet | null;
+  /** A teaching tunnel may consume a matching inner packet after filtering and source NAT. */
+  consumeForward?(input: L3If, output: L3If, packet: Ipv4Packet): boolean;
   /** Packet that a router will not forward but may relay (DHCP helper). */
   onBroadcast?(iface: L3If, pkt: Ipv4Packet): void;
   /** Called for routing protocol packets (OSPF). */
@@ -552,6 +554,7 @@ export class IpStack {
       this.owner.drop(frame, "Directed broadcast not forwarded");
       return;
     }
+    if (this.hooks.consumeForward?.(inIface, hop.iface, out)) return;
     this.resolveAndSend(hop.iface, hop.nextHop, out);
   }
 
@@ -599,7 +602,7 @@ export class IpStack {
         dst: pkt.src,
         ttl: 255,
         protocol: "icmp",
-        payload: { kind: "icmp", type: "echo-reply", code: 0, ident: m.ident, seq: m.seq, ...(m.size !== undefined ? { size: m.size } : {}) },
+        payload: { kind: "icmp", type: "echo-reply", code: 0, ident: m.ident, seq: m.seq, ...(m.echoData ? { echoData: m.echoData } : {}), ...(m.size !== undefined ? { size: m.size } : {}) },
       });
       return;
     }

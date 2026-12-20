@@ -57,7 +57,8 @@ function ifStatus(dev: IosDevice, name: string): { status: string; protocol: str
     const parent = dev.parentPort(name);
     let status = "down";
     if (c?.shutdown) status = "administratively down";
-    else if (isLoop || (parent && parent.isUp)) status = "up";
+    else if (isLoop || (parent && parent.isUp) || (name.startsWith("Vlan") && l3?.isUp())) status = "up";
+    if (dev.fabric?.port(name)) return {status, protocol: parent?.isUp ? "up" : "down", ip: "unassigned", method: "unset"};
     return { status, protocol: l3?.isUp() ? "up" : "down", ip, method: c?.ip ? "manual" : "unset" };
   }
   const sw = dev as Switch;
@@ -112,10 +113,15 @@ export function showInterfaces(dev: IosDevice, only?: string): string {
     if (only && n.toLowerCase() !== only.toLowerCase()) continue;
     const s = ifStatus(dev, n);
     const p = dev instanceof Router ? dev.parentPort(n) : dev.port(n);
-    const mac = dev instanceof Router ? dev.l3Interfaces().find((i) => i.name === n)?.mac : p?.mac;
+    const fabric = dev instanceof Router ? dev.fabric : dev instanceof Switch ? dev : undefined;
+    const svi = n.startsWith("Vlan") ? Number(n.slice(4)) : undefined;
+    const base = svi !== undefined ? fabric?.sviBaseMac(svi) : undefined;
+    const mac = svi !== undefined ? fabric?.cfg.svis[svi]?.mac ?? base
+      : dev instanceof Router ? dev.l3Interfaces().find((i) => i.name === n)?.mac ?? p?.mac : p?.mac;
+    const bia = dev instanceof Router && p ? dev.cfg.interfaces[p.name]?.bia ?? p.mac : base ?? mac;
     const typ = n.startsWith("Port-channel") ? "EtherChannel" : n.startsWith("Serial") ? "Serial" : n.startsWith("Loopback") ? "Loopback" : n.startsWith("Vlan") ? "EtherSVI" : p?.speed === 1000 ? "Gigabit Ethernet" : "Fast Ethernet";
     out.push(`${n} is ${s.status}, line protocol is ${s.protocol}${s.protocol === "down" && s.status === "up" && dev instanceof Switch ? " (notconnect)" : ""}`);
-    out.push(`  Hardware is ${typ}${mac && !n.startsWith("Serial") && !n.startsWith("Loopback") ? `, address is ${macDotted(mac)} (bia ${macDotted(mac)})` : ""}`);
+    out.push(`  Hardware is ${typ}${mac && bia && !n.startsWith("Serial") && !n.startsWith("Loopback") ? `, address is ${macDotted(mac)} (bia ${macDotted(bia)})` : ""}`);
     if (p?.description) out.push(`  Description: ${p.description}`);
     if (s.ip !== "unassigned") {
       const mask = dev instanceof Router ? dev.cfg.interfaces[n]?.mask : n.startsWith("Vlan") ? (dev as Switch).cfg.svis[Number(n.slice(4))]?.mask : (dev as Switch).cfg.ports[n]?.mask;
@@ -352,6 +358,35 @@ export function showAccessLists(dev: Router | Switch, only?: string): string {
     void numbered;
   }
   return out.join("\n");
+}
+
+export function showDhcpSnooping(sw: Switch): string {
+  const cfg = sw.cfg.dhcpSnooping;
+  const lines = [
+    "Switch DHCP snooping is " + (cfg?.enabled ? "enabled" : "disabled"),
+    "DHCP snooping is configured on following VLANs:",
+    compressVlans(cfg?.vlans ?? []) || "none",
+    "DHCP snooping is operational on following VLANs:",
+    compressVlans([...sw.snooping.active]) || "none",
+    "Interface                   Trusted",
+  ];
+  for (const p of sw.forwardingPorts()) {
+    if (p.media !== "console" && sw.portCfg(p).dhcpSnoopingTrust && !sw.portCfg(p).routed)
+      lines.push(pad(p.name, 28) + "yes");
+  }
+  return lines.join("\n");
+}
+
+export function showDhcpSnoopingBinding(sw: Switch): string {
+  const now = sw.net?.time ?? 0;
+  const rows = sw.snooping.bindings(now);
+  const lines = ["MacAddress        IpAddress        Lease(sec)  Type             VLAN    Interface"];
+  for (const b of rows) {
+    const lease = Math.ceil((b.expires - now) / 1000);
+    lines.push(pad(macDotted(b.mac), 18) + pad(b.ip, 17) + pad(lease, 12) + "dhcp-snooping    " + pad(b.vlan, 8) + b.port);
+  }
+  lines.push("Total number of bindings: " + rows.length);
+  return lines.join("\n");
 }
 
 export function showDhcpBinding(dev: Router | Switch): string {
@@ -607,6 +642,7 @@ export function runningConfig(dev: IosDevice): string {
       if (p.network) out.push(` network ${p.network} ${p.mask}`);
       if (p.defaultRouter) out.push(` default-router ${p.defaultRouter}`);
       if (p.dns) out.push(` dns-server ${p.dns}`);
+      if (p.tftpServers?.length) out.push(` option 150 ip ${p.tftpServers.join(" ")}`);
       if (p.lease !== undefined) {
         const minutes = Math.floor(p.lease % 3600 / 60);
         out.push(p.lease === 0x7fffffff ? " lease infinite" : " lease " + Math.floor(p.lease / 86400) + " " + Math.floor(p.lease % 86400 / 3600) + (minutes ? " " + minutes : ""));
@@ -619,11 +655,31 @@ export function runningConfig(dev: IosDevice): string {
     const c = dev.cfg;
     out.push(...commonUsers(dev));
     if (!c.ipRouting) out.push("no ip routing", "!");
+    if (c.ipv6CefDisabled) out.push("no ipv6 cef");
+    if (c.pvstDefault || dev.fabric) out.push("spanning-tree mode pvst");
+    if (dev.fabric) {
+      for (const [id, label] of Object.entries(dev.fabric.cfg.vlans)) {
+        if (id === "1" || (+id >= 1002 && +id <= 1005)) continue;
+        out.push("vlan " + id, " name " + label, "!");
+      }
+    }
     for (const name of Object.keys(c.interfaces).sort(ifSort)) {
       const i = c.interfaces[name];
       out.push(`interface ${name}`);
       if (i.description) out.push(` description ${i.description}`);
+      if (dev.fabric?.port(name)) {
+        const port = dev.fabric.portCfg(name);
+        if (port.mode !== "dynamic") out.push(" switchport mode " + port.mode);
+        if (port.accessVlan !== 1) out.push(" switchport access vlan " + port.accessVlan);
+        if (port.voiceVlan) out.push(" switchport voice vlan " + port.voiceVlan);
+        if (port.nativeVlan !== 1) out.push(" switchport trunk native vlan " + port.nativeVlan);
+        if (port.allowed !== "all") out.push(" switchport trunk allowed vlan " + (port.allowed.join(",") || "none"));
+        if (i.shutdown) out.push(" shutdown");
+        out.push("!");
+        continue;
+      }
       if (i.dot1q !== undefined) out.push(` encapsulation dot1Q ${i.dot1q}${i.native ? " native" : ""}`);
+      if (i.mac && (i.bia || name.includes(".") || name.startsWith("Vlan"))) out.push(` mac-address ${macDotted(i.mac)}`);
       if (i.encapsulation === "ppp") out.push(" encapsulation ppp");
       if (i.bandwidth) out.push(` bandwidth ${i.bandwidth}`);
       if (i.dhcpClient) out.push(" ip address dhcp");
@@ -657,6 +713,8 @@ export function runningConfig(dev: IosDevice): string {
     const c = sw.cfg;
     out.push(...commonUsers(dev));
     if (sw.layer3 && c.ipRouting) out.push("ip routing", "!");
+    if (c.dhcpSnooping?.vlans.length) out.push("ip dhcp snooping vlan " + compressVlans(c.dhcpSnooping.vlans));
+    if (c.dhcpSnooping?.enabled) out.push("ip dhcp snooping");
     if (c.lacpPriority !== undefined) out.push("lacp system-priority " + c.lacpPriority, "!");
     for (const e of c.ports ? [] : []) out.push(e);
     out.push(`spanning-tree mode ${c.stp.mode}`);
@@ -678,6 +736,7 @@ export function runningConfig(dev: IosDevice): string {
       } else {
         if (i.mode === "access" && i.accessVlan !== 1) out.push(` switchport access vlan ${i.accessVlan}`);
         if (i.voiceVlan) out.push(` switchport voice vlan ${i.voiceVlan}`);
+        if (i.dhcpSnoopingTrust) out.push(" ip dhcp snooping trust");
         if (i.mode === "trunk" && i.nativeVlan !== 1) out.push(` switchport trunk native vlan ${i.nativeVlan}`);
         if (i.mode === "trunk" && i.allowed !== "all") out.push(` switchport trunk allowed vlan ${compressVlans(i.allowed)}`);
         if (i.mode !== "dynamic") out.push(` switchport mode ${i.mode}`);
@@ -704,6 +763,7 @@ export function runningConfig(dev: IosDevice): string {
     }
     for (const [k, s] of Object.entries(c.svis)) {
       out.push(`interface Vlan${k}`);
+      if (s.mac) out.push(` mac-address ${macDotted(s.mac)}`);
       if (s.bandwidth) out.push(` bandwidth ${s.bandwidth}`);
       out.push(...ospfLines(s));
       if (s.description) out.push(` description ${s.description}`);

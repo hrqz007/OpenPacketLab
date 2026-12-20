@@ -5,13 +5,17 @@ import { test } from "vitest";
 import { Network, autoCable } from "../src/engine/network";
 import { Host } from "../src/engine/devices/host";
 import { Router } from "../src/engine/devices/router";
+import { Switch } from "../src/engine/devices/switch";
 import { runServices } from "../scripts/teaching/probes";
 
-function fixture({ dhcp = false, pool = false, permit = true, outside = true, overload = true, noReturn = false } = {}) {
-  const net = new Network();
-  const pc = new Host("PC1", "pc", "client");
-  const dst = new Host("SRV1", "server", "outside");
-  const edge = new Router("R1", "edge");
+function fixture(
+  { dhcp = false, pool = false, permit = true, outside = true, overload = true, noReturn = false } = {},
+  net = new Network(),
+  suffix = "",
+) {
+  const pc = new Host("PC1" + suffix, "pc", "client");
+  const dst = new Host("SRV1" + suffix, "server", "outside");
+  const edge = new Router("R1" + suffix, "edge");
   const mask = "255.255.255.0";
   const gateway = "10.5.2.1";
   for (const d of [edge, pc, dst]) net.add(d);
@@ -179,8 +183,65 @@ test("missing outside role: do not fabricate an Internet target or infer a failu
   assert.equal(nat.probes.length, 0);
 });
 
-test("a second inside network is tried after a failed path, never after success", () => {
-  for (const broken of [true, false]) {
+test("independent exits get separate samples, within a fixed protocol budget", () => {
+  for (const n of [7, 13]) {
+    const net = new Network();
+    for (let i = 0; i < n; i++) fixture({}, net, "-" + i);
+    const { nat, limited } = runServices(net);
+    assert.equal(nat.routers, n);
+    assert.equal(nat.probes.length, 12);
+    assert.equal(new Set(nat.probes.map((p) => p.device)).size, Math.min(n, 12));
+    assert.equal(nat.skipped.length, Math.max(n - 12, 0));
+    assert.equal(limited, n > 12);
+    for (const p of nat.probes) {
+      assert.equal(p.status, "translated_reply");
+      assert.equal(p.source.split("-")[1], p.target.split("-")[1]);
+    }
+  }
+});
+
+test("a host-only permit cannot hide other hosts on that same network", () => {
+  const { net, edge, pc } = fixture();
+  const second = new Host("PC2", "pc", "client2");
+  const sw = new Switch("S1", "access");
+  net.add(sw);
+  net.add(second);
+  net.disconnect(pc.nic.link!.id);
+  const ports = [edge.port("GigabitEthernet0/0")!, pc.nic, second.nic];
+  ports.forEach((p, i) => net.connect(p, sw.ports[i], autoCable(p, sw.ports[i])!));
+  second.ipConfig = { ...pc.ipConfig, ip: "10.5.2.11" };
+  second.applyConfig();
+  edge.cfg.acls["1"].entries[0].src = { addr: second.ipConfig.ip, wc: "0.0.0.0" };
+  edge.applyConfig();
+  net.advance(45000);
+  const { nat } = runServices(net);
+  assert.deepEqual(
+    nat.probes.filter((p) => p.protocol === "icmp").map((p) => [p.source, p.status]),
+    [[second.id, "translated_reply"], [pc.id, "reply_only"]],
+  );
+});
+
+test("test a private-to-external path even with all NAT configuration missing", () => {
+  const { net, edge, pc, dst } = fixture();
+  edge.cfg.nat.rules.length = 0;
+  edge.ifCfg("GigabitEthernet0/0").nat = undefined;
+  edge.ifCfg("GigabitEthernet0/1").nat = undefined;
+  edge.applyConfig();
+  const before = JSON.stringify(edge.cfg);
+  const { nat } = runServices(net);
+  assert.equal(nat.routers, 1);
+  assert.deepEqual(nat.probes.map((p) => p.protocol), ["icmp", "http"]);
+  assert.ok(nat.probes.every((p) => p.source === pc.id && p.target === dst.id && p.device === edge.id));
+  assert.ok(nat.probes.every((p) => p.traversed && !p.translated && p.status === "reply_only"));
+  assert.equal(JSON.stringify(edge.cfg), before);
+  dst.ipConfig.ip = "10.7.0.2";
+  dst.ipConfig.gateway = "10.7.0.1";
+  dst.applyConfig();
+  assert.equal(runServices(net).nat.probes.length, 0);
+});
+
+test("a second network is sampled even after a success and even when omitted by the ACL", () => {
+  for (const mode of ["broken gateway", "success", "acl miss"]) {
     const { net, edge, pc } = fixture();
     const second = new Host("PC2", "pc", "client2");
     net.add(second);
@@ -189,7 +250,7 @@ test("a second inside network is tried after a failed path, never after success"
     cfg.mask = "255.255.255.0";
     cfg.shutdown = false;
     cfg.nat = "inside";
-    edge.cfg.acls["1"].entries.push({
+    if (mode !== "acl miss") edge.cfg.acls["1"].entries.push({
       seq: 20,
       action: "permit",
       protocol: "ip",
@@ -206,19 +267,19 @@ test("a second inside network is tried after a failed path, never after success"
       dns: "",
     };
     second.applyConfig();
-    if (broken) {
+    if (mode === "broken gateway") {
       pc.ipConfig.gateway = "10.5.2.254";
       pc.applyConfig();
     }
     const { nat } = runServices(net);
     assert.deepEqual(
       nat.probes.map((p) => p.attempt),
-      broken ? [1, 1, 2, 2] : [1, 1],
+      [1, 1, 2, 2],
     );
     const last = nat.probes.at(-1)!;
-    assert.equal(last.source, broken ? second.id : pc.id);
-    assert.equal(last.status, "translated_reply");
-    if (broken) assert.equal(nat.probes[0].status, "unverified");
+    assert.equal(last.source, second.id);
+    assert.equal(last.status, mode === "acl miss" ? "reply_only" : "translated_reply");
+    assert.equal(nat.probes[0].status, mode === "broken gateway" ? "unverified" : "translated_reply");
   }
 });
 

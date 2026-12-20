@@ -6,6 +6,7 @@ import { aclTypeForNumber, ICMP_NAMES, PORT_NAMES, type Acl, type AclEntry, type
 import type { IosDevice } from "../devices/ios";
 import { Router } from "../devices/router";
 import { setTrack } from "../devices/standby";
+import { snoopingVlans } from "../devices/dhcpSnooping";
 import { defaultEigrp, defaultOspf, defaultRip, type OspfInterfaceSettings } from "../devices/routing";
 import { Switch, type SwitchPortConfig } from "../devices/switch";
 import type { IpStack } from "../ipstack";
@@ -481,6 +482,11 @@ export class CliSession {
   private ifExists(name: string): boolean {
     const r = this.router;
     if (r) {
+      if (/^Vlan\d+$/.test(name)) {
+        const id = Number(name.slice(4));
+        return id === 1 || (!!r.fabric && id >= 2 && id <= 4094);
+      }
+      if (name.includes(".") && r.fabric?.port(name.split(".")[0])) return false;
       if (/^Loopback\d+$/.test(name) || /^Tunnel\d+$/.test(name)) return true;
       const base = name.split(".")[0];
       return !!r.port(base) && r.port(base)!.media !== "console";
@@ -495,7 +501,7 @@ export class CliSession {
   private canonicalIf(name: string): string {
     const dev = this.dev;
     const base = name.split(".")[0];
-    const p = dev.port(base);
+    const p = dev.port(base) ?? dev.port(dev.importedPorts.get(base) ?? base);
     if (p) return p.name + (name.includes(".") ? "." + name.split(".")[1] : "");
     return name;
   }
@@ -534,6 +540,8 @@ export class CliSession {
   private register() {
     const isR = () => !!this.router;
     const isSw = () => !!this.sw;
+    const fabric = () => this.sw ?? this.router?.fabric;
+    const hasFabric = () => !!fabric();
     const d = (c: CommandDef, when: () => boolean = () => true) => {
       if (when()) this.def(c);
     };
@@ -669,6 +677,12 @@ export class CliSession {
         [t.name,t.group,t.priority,t.preempt ? "P" : "-",t.role,t.active === t.ip ? "local" : t.active ?? "unknown",
           t.standby === t.ip ? "local" : t.standby ?? "unknown",t.vip].join(" ")), ...notes].join("\n");
     }, () => isR() || !!this.sw?.layer3);
+    S("ip dhcp snooping", () => show.showDhcpSnooping(this.sw!), isSw);
+    S("ip dhcp snooping binding", () => show.showDhcpSnoopingBinding(this.sw!), isSw);
+    S("ip dhcp snooping statistics", () => {
+      const s = this.sw!.snooping;
+      return "Packets forwarded: " + s.forwarded + "\nPackets dropped: " + s.dropped;
+    }, isSw);
     S(["ip dhcp binding"], () => show.showDhcpBinding(this.dev as Router | Switch));
     S(["ip dhcp pool"], () => {
       const dhcpDevice = this.router ?? this.sw!;
@@ -683,14 +697,14 @@ export class CliSession {
       const outs = Object.entries(r.cfg.interfaces).filter(([, c]) => c.nat === "outside").map(([n]) => n);
       return `Total translations: ${r.natTable.length} (${r.cfg.nat.statics.length} static, ${r.natTable.filter((e) => !e.static).length} dynamic, ${r.natTable.filter((e) => e.insideGlobalPort !== undefined).length} extended)\nOutside Interfaces: ${outs.join(", ")}\nInside Interfaces: ${ins.join(", ")}`;
     }, isR);
-    S(["mac address-table", "mac-address-table", "mac address-table dynamic"], () => show.showMacTable(this.sw!), isSw);
-    S(["vlan brief", "vlan"], (a) => show.showVlanBrief(this.sw!, a._lit !== undefined ? true : true), isSw);
-    S(["interfaces trunk"], () => show.showTrunk(this.sw!), isSw);
+    S(["mac address-table", "mac-address-table", "mac address-table dynamic"], () => show.showMacTable(fabric()!), hasFabric);
+    S(["vlan brief", "vlan"], (a) => show.showVlanBrief(fabric()!, a._lit !== undefined ? true : true), hasFabric);
+    S(["interfaces trunk"], () => show.showTrunk(fabric()!), hasFabric);
     S(["interfaces status"], () => show.showInterfacesStatus(this.sw!), isSw);
     S(["interfaces counters errors", "interfaces counters"], () => show.showCountersErrors(this.dev), isSw);
     S(["system mtu"], () => `Global Ethernet MTU is ${this.sw!.cfg.mtu ?? 1500} bytes.`, isSw);
     S("etherchannel summary", () => show.showEtherChannelSummary(this.sw!), isSw);
-    S(["spanning-tree", "spanning-tree vlan <v:num:1-4094>"], () => show.showSpanningTree(this.sw!), isSw);
+    S(["spanning-tree", "spanning-tree vlan <v:num:1-4094>"], () => show.showSpanningTree(fabric()!), hasFabric);
     S(["port-security", "port-security interface <if:if>"], (a) => show.showPortSecurity(this.sw!, a.if ? this.canonicalIf(a.if) : undefined), isSw);
     S(["port-security address"], () => {
       const sw = this.sw!;
@@ -759,6 +773,13 @@ export class CliSession {
       this.dev.ios.lldp = !neg;
     } });
     d({ modes: ["config"], syntax: ["logging <ip:ip>", "logging host <ip:ip>"], no: true, help: { logging: "Modify message logging facilities" }, run: (a, neg) => (this.dev.ios.logging.host = neg ? undefined : a.ip) });
+
+    // This IPv4 teaching model can preserve an explicit disable directive.
+    // Enabling IPv6 CEF would require an IPv6 forwarding plane.
+    d({ modes: ["config"], syntax: "ipv6 cef", no: true, run: (_a, neg) => {
+      if (!neg) return this.write("% Invalid input detected: IPv6 CEF is not emulated.\n");
+      this.router!.cfg.ipv6CefDisabled = true;
+    } }, isR);
 
     // interface selection
     const enterIf = (name0: string) => {
@@ -884,6 +905,7 @@ export class CliSession {
       forIfs((n) => {
         const r = this.router;
         if (r) {
+          if (r.fabric?.port(n) && !neg) throw new Error("Invalid input detected: assign the IP to an SVI");
           const c = r.ifCfg(n);
           c.dhcpClient = !neg && !a.ip;
           c.ip = neg ? undefined : a.ip;
@@ -1015,15 +1037,28 @@ export class CliSession {
       });
     } }, isR);
     d({ modes: IF_MODES, syntax: ["ppp authentication {chap|pap}", "ppp pap sent-username <x:line>"], no: true, hidden: true, run: () => {} }, isR);
-    d({ modes: IF_MODES, syntax: "mac-address <mac:mac>", no: true, help: { "mac-address": "Manually set interface MAC address" }, run: (a, neg) => forIfs((n) => {
-      if (this.router) this.router.ifCfg(n).mac = neg ? undefined : normalizeMac(a.mac);
-    }) }, isR);
+    d({ modes: ["if", "subif"], syntax: "mac-address <mac:mac>", no: true, help: { "mac-address": "Manually set interface MAC address" }, run: (a, neg) => {
+      const mac = neg ? undefined : normalizeMac(a.mac);
+      if (mac && (mac === "00:00:00:00:00:00" || (parseInt(mac.slice(0, 2), 16) & 1)))
+        throw new Error("Invalid MAC address: use a nonzero unicast address");
+      const dev = this.router ?? this.sw!;
+      const name = this.ctx.ifaces[0];
+      if (dev instanceof Router) dev.setInterfaceMac(name, mac);
+      else {
+        const svi = name.startsWith("Vlan") && dev.cfg.svis[Number(name.slice(4))];
+        if (!svi) throw new Error("Invalid input detected: VLAN interface required");
+        svi.mac = mac;
+      }
+      this.commit();
+      for (const i of dev.l3Interfaces())
+        if (i.name === name || i.name.startsWith(name + ".")) dev.stack.gratuitousArp(i);
+    } });
 
     // switchport
     const portsOnly = (fn: (c: SwitchPortConfig, name: string) => void) =>
       forIfs((n) => {
-        if (/^Vlan/.test(n)) throw new Error("Invalid input detected: not a switchport");
-        const sw = this.sw!, cfg = sw.portCfg(n);
+        if (/^Vlan/.test(n) || (this.router && !fabric()?.port(n))) throw new Error("Invalid input detected: not a switchport");
+        const sw = fabric()!, cfg = sw.portCfg(n);
         fn(cfg, n);
         if (n.startsWith("Port-channel")) {
           cfg.channelInherited = false;
@@ -1032,22 +1067,22 @@ export class CliSession {
       });
     d({ modes: IF_MODES, syntax: "switchport mode {access|trunk}", no: true, help: { switchport: "Set switching mode characteristics", mode: "Set trunking mode of the interface", access: "Set trunking mode to ACCESS unconditionally", trunk: "Set trunking mode to TRUNK unconditionally" }, run: (_a, neg) => portsOnly((c) => {
       c.mode = neg ? "dynamic" : (this.lastLit("access", "trunk") as "access" | "trunk");
-    }) }, isSw);
-    d({ modes: IF_MODES, syntax: ["switchport mode dynamic {auto|desirable}"], run: () => portsOnly((c) => (c.mode = "dynamic")) }, isSw);
-    d({ modes: IF_MODES, syntax: ["switchport nonegotiate", "switchport trunk encapsulation dot1q"], no: true, run: () => {} }, isSw);
+    }) }, hasFabric);
+    d({ modes: IF_MODES, syntax: ["switchport mode dynamic {auto|desirable}"], run: () => portsOnly((c) => (c.mode = "dynamic")) }, hasFabric);
+    d({ modes: IF_MODES, syntax: ["switchport nonegotiate", "switchport trunk encapsulation dot1q"], no: true, run: () => {} }, hasFabric);
     d({ modes: IF_MODES, syntax: "switchport access vlan <vlan:num:1-4094>", no: true, help: { "access": "Set access mode characteristics of the interface", vlan: "Set VLAN when interface is in access mode" }, run: (a, neg) => portsOnly((c) => {
       const v = neg ? 1 : Number(a.vlan);
-      if (!(v in this.sw!.cfg.vlans)) {
-        this.sw!.cfg.vlans[v] = show.vlanNameDefault(v);
+      if (!(v in fabric()!.cfg.vlans)) {
+        fabric()!.cfg.vlans[v] = show.vlanNameDefault(v);
         this.write(`% Access VLAN does not exist. Creating vlan ${v}\n`);
       }
       c.accessVlan = v;
-    }) }, isSw);
-    d({ modes: IF_MODES, syntax: "switchport voice vlan <vlan:num:1-4094>", no: true, run: (a, neg) => portsOnly((c) => (c.voiceVlan = neg ? undefined : Number(a.vlan))) }, isSw);
-    d({ modes: IF_MODES, syntax: "switchport trunk native vlan <vlan:num:1-4094>", no: true, help: { trunk: "Set trunking characteristics of the interface", native: "Set trunking native characteristics when interface is in trunking mode" }, run: (a, neg) => portsOnly((c) => (c.nativeVlan = neg ? 1 : Number(a.vlan))) }, isSw);
+    }) }, hasFabric);
+    d({ modes: IF_MODES, syntax: "switchport voice vlan <vlan:num:1-4094>", no: true, run: (a, neg) => portsOnly((c) => (c.voiceVlan = neg ? undefined : Number(a.vlan))) }, hasFabric);
+    d({ modes: IF_MODES, syntax: "switchport trunk native vlan <vlan:num:1-4094>", no: true, help: { trunk: "Set trunking characteristics of the interface", native: "Set trunking native characteristics when interface is in trunking mode" }, run: (a, neg) => portsOnly((c) => (c.nativeVlan = neg ? 1 : Number(a.vlan))) }, hasFabric);
     d({ modes: IF_MODES, syntax: ["switchport trunk allowed vlan <list:vlans>", "switchport trunk allowed vlan add <list:vlans>", "switchport trunk allowed vlan remove <list:vlans>", "switchport trunk allowed vlan except <list:vlans>", "switchport trunk allowed vlan all", "switchport trunk allowed vlan none"], no: true, help: { allowed: "Set allowed VLAN characteristics when interface is in trunking mode" }, run: (a, neg) => portsOnly((c) => {
       const last = this.history[this.history.length - 1] ?? "";
-      const all = Object.keys(this.sw!.cfg.vlans).map(Number);
+      const all = Object.keys(fabric()!.cfg.vlans).map(Number);
       const cur = c.allowed === "all" ? [...Array(4094)].map((_, i) => i + 1) : c.allowed;
       if (neg || / all\s*$/.test(last)) return void (c.allowed = "all");
       if (/ none\s*$/.test(last)) return void (c.allowed = []);
@@ -1058,7 +1093,7 @@ export class CliSession {
       else c.allowed = list;
       if (Array.isArray(c.allowed) && c.allowed.length >= 4094) c.allowed = "all";
       void all;
-    }) }, isSw);
+    }) }, hasFabric);
     d({ modes: IF_MODES, syntax: "switchport", no: true, help: { switchport: "Set switching mode characteristics" }, run: (_a, neg) => portsOnly((c) => {
       if (!this.sw!.layer3 && neg) throw new Error("Invalid input detected: this switch does not support routed ports");
       c.routed = neg;
@@ -1275,6 +1310,35 @@ export class CliSession {
     } });
     d({ modes: ["router"], syntax: ["log-adjacency-changes", "distance <n:num:1-255>", "timers basic <x:line>", "variance <n:num:1-128>", "area <x:line>"], no: true, hidden: true, run: () => {} });
 
+    // ------------------------------------------------------------ DHCP snooping
+    d({ modes: ["config"], syntax: "ip dhcp snooping", no: true,
+      help: { snooping: "Enable DHCP snooping on the configured VLANs" },
+      run: (_a, neg) => {
+        const sw = this.sw!;
+        sw.cfg.dhcpSnooping = { enabled: !neg, vlans: sw.cfg.dhcpSnooping?.vlans ?? [] };
+        sw.snooping.configure(sw);
+      },
+    }, isSw);
+    d({ modes: ["config"], syntax: "ip dhcp snooping vlan <list:vlans>", no: true,
+      help: { vlan: "Enable DHCP snooping on a VLAN or range of VLANs" },
+      run: (a, neg) => {
+        const sw = this.sw!, cfg = sw.cfg.dhcpSnooping;
+        const vlans = snoopingVlans(cfg?.vlans ?? [], a.list, neg);
+        sw.cfg.dhcpSnooping = { enabled: !!cfg?.enabled, vlans };
+        sw.snooping.configure(sw);
+      },
+    }, isSw);
+    d({ modes: IF_MODES, syntax: "ip dhcp snooping trust", no: true,
+      help: { trust: "Trust DHCP server replies arriving on this switchport" },
+      run: (_a, neg) => {
+        const sw = this.sw!;
+        if (this.ctx.ifaces.some(n => !sw.port(n) || sw.portCfg(n).routed))
+          throw new Error("Invalid input detected: DHCP snooping requires a Layer 2 switchport");
+        for (const n of this.ctx.ifaces) sw.portCfg(n).dhcpSnoopingTrust = !neg;
+        sw.snooping.configure(sw);
+      },
+    }, isSw);
+
     // ------------------------------------------------------------ DHCP
     d({ modes: ["config"], syntax: "service dhcp", no: true, run: (_a, neg) => {
       (this.router ?? this.sw!).cfg.serviceDhcp = !neg;
@@ -1307,6 +1371,18 @@ export class CliSession {
     } });
     d({ modes: ["dhcp"], syntax: "default-router <ip:ip>", no: true, help: { "default-router": "Default routers" }, run: (a, neg) => void (pool().defaultRouter = neg ? undefined : a.ip) });
     d({ modes: ["dhcp"], syntax: "dns-server <ip:ip>", no: true, help: { "dns-server": "DNS servers" }, run: (a, neg) => void (pool().dns = neg ? undefined : a.ip) });
+    d({ modes: ["dhcp"], syntax: "option <code:num:150-150> ip <addresses:line>", no: true,
+      help: { option: "DHCP option", ip: "TFTP server IPv4 addresses in selection order" },
+      run: (a, neg) => {
+        if (a.code !== "150") throw new Error("Invalid DHCP option: specify 150");
+        const servers = a.addresses?.trim().split(/\s+/);
+        // One option has at most 255 octets, four per IPv4 address.
+        if ((!neg && !servers) || (servers && (servers.length > 63 || servers.some(ip => {
+          const first = Number(ip.split(".")[0]);
+          return !isValidIp(ip) || first === 0 || first >= 224;
+        })))) throw new Error("Invalid TFTP server list: expected 1-63 unicast IPv4 addresses");
+        pool().tftpServers = neg ? undefined : servers;
+      } });
     d({ modes: ["dhcp"], syntax: "domain-name <name:word>", no: true, help: { "domain-name": "Domain name" }, run: (a, neg) => void (pool().domain = neg ? undefined : a.name) });
     d({ modes: ["dhcp"], syntax: ["lease <d:num:0-365>", "lease <d:num:0-365> <h:num:0-23>", "lease <d:num:0-365> <h:num:0-23> <m:num:0-59>", "lease infinite"], no: true, help: { lease: "Address lease time" }, run: (a, neg) => {
       const seconds = a.d === undefined ? 0x7fffffff : Number(a.d) * 86400 + Number(a.h ?? 0) * 3600 + Number(a.m ?? 0) * 60;
@@ -1388,7 +1464,7 @@ export class CliSession {
 
     // ------------------------------------------------------------ VLAN
     d({ modes: ["config", "vlan"], syntax: "vlan <list:vlans>", no: true, help: { vlan: "Vlan commands" }, run: (a, neg) => {
-      const sw = this.sw!;
+      const sw = fabric()!;
       const list = expandVlans(a.list).filter((v) => v >= 1 && v <= 4094);
       if (neg) {
         for (const v of list) if (v !== 1 && !(v >= 1002 && v <= 1005)) delete sw.cfg.vlans[v];
@@ -1398,10 +1474,10 @@ export class CliSession {
       this.mode = "vlan";
       this.ctx = { ifaces: [], vlans: list };
       this.commit();
-    } }, isSw);
+    } }, hasFabric);
     d({ modes: ["vlan"], syntax: "name <name:word>", no: true, help: { name: "Ascii name of the VLAN" }, run: (a, neg) => {
-      for (const v of this.ctx.vlans ?? []) this.sw!.cfg.vlans[v] = neg ? show.vlanNameDefault(v) : a.name;
-    } }, isSw);
+      for (const v of this.ctx.vlans ?? []) fabric()!.cfg.vlans[v] = neg ? show.vlanNameDefault(v) : a.name;
+    } }, hasFabric);
     d({ modes: ["vlan"], syntax: ["state {active|suspend}", "shutdown"], no: true, hidden: true, run: () => {} }, isSw);
     d({ modes: ["config"], syntax: ["vtp mode {server|client|transparent|off}", "vtp domain <name:word>", "vtp password <pw:word>", "vtp version <v:num:1-3>"], no: true, help: { vtp: "Configure global VTP state" }, run: (a) => {
       const sw = this.sw!;
@@ -1416,9 +1492,14 @@ export class CliSession {
     } }, isSw);
     d({ modes: ["config"], syntax: ["spanning-tree mode {pvst|rapid-pvst|mst}"], no: true, help: { "spanning-tree": "Spanning Tree Subsystem", mode: "Spanning tree operating mode" }, run: (_a, neg) => {
       const m = this.lastLit("pvst", "rapid-pvst", "mst");
-      this.sw!.cfg.stp.mode = neg || m === "mst" ? "pvst" : (m as "pvst");
+      if (this.router) {
+        if (!neg && m !== "pvst") return this.write("% Invalid input: router supports PVST only.\n");
+        this.router.cfg.pvstDefault = !neg;
+        if (!this.router.fabric) return;
+      }
+      fabric()!.cfg.stp.mode = neg || m === "mst" ? "pvst" : (m as "pvst");
       this.commit();
-    } }, isSw);
+    } }, () => isSw() || isR());
     d({ modes: ["config"], syntax: ["spanning-tree vlan <v:vlans> priority <p:num:0-61440>", "spanning-tree vlan <v:vlans> root {primary|secondary}", "spanning-tree vlan <v:vlans>"], no: true, help: { priority: "Set the bridge priority for the spanning tree", root: "Configure switch as root" }, run: (a, neg) => {
       const sw = this.sw!;
       if (a.p) {

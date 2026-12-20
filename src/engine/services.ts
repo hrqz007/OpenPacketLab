@@ -16,6 +16,7 @@ export interface DhcpPool {
   defaultRouter?: string;
   dns?: string;
   domain?: string;
+  tftpServers?: string[];
   /** Lease in seconds. */
   lease?: number;
   /** Server-style pools: first address and maximum number of clients. */
@@ -131,6 +132,7 @@ export class DhcpServer {
         router: pool.defaultRouter,
         dns: pool.dns,
         domain: pool.domain,
+        tftpServers: type === "ack" || type === "offer" ? pool.tftpServers?.slice() : undefined,
         lease: pool.lease ?? 86400,
         relayIp: msg.relayIp,
       };
@@ -198,6 +200,7 @@ export interface DhcpLease {
   router?: string;
   dns?: string;
   domain?: string;
+  tftpServers?: string[];
   server?: string;
   relay?: string;
 }
@@ -327,7 +330,8 @@ export class DhcpClient {
       this.exchange.push("ack");
       this.renewal = undefined;
       this.state = "bound";
-      this.lease = { ip: msg.yourIp, mask: msg.mask, router: msg.router, dns: msg.dns, domain: msg.domain, server: msg.serverIp, relay: msg.relayIp };
+      this.lease = { ip: msg.yourIp, mask: msg.mask, router: msg.router, dns: msg.dns, domain: msg.domain,
+        tftpServers: msg.tftpServers?.slice(), server: msg.serverIp, relay: msg.relayIp };
       this.onBound?.(this.lease);
       this.maintain(this.lease, msg.lease ?? 86400);
     } else if (msg.type === "nak") {

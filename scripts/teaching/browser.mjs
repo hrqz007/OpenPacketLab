@@ -12,7 +12,7 @@ await build({
     rolldownOptions: {
       external: ["node:crypto"],
       treeshake: { moduleSideEffects: false },
-      output: { banner: "/*! OpenPacketLab teaching engine · Apache-2.0 · Copyright 2026 The OpenPacketLab contributors · Modified 2026 BTTC Network Teaching Team. See accompanying NOTICE and licenses. */" },
+      output: { banner: "/*! OpenPacketLab engine (Apache-2.0). Copyright 2026 The OpenPacketLab contributors. Modified 2026 BTTC Network Teaching Team. Independent teaching probes (MITNC-1.0). See accompanying LICENSE, NOTICE and PROBES-LICENSE. */" },
       plugins: [{
         name: "teaching-browser-boundary",
         generateBundle(_, bundle) {

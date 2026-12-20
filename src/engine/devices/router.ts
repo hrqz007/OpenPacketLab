@@ -3,6 +3,7 @@
 // loopbacks, static and dynamic routing, DHCP server/relay, ACLs and NAT/PAT.
 
 import { isValidIp, isValidMask, macDotted, matchesWildcard, ipToInt, intToIp, type MAC } from "../addr";
+import { Switch, type SwitchConfig } from "./switch";
 import { Standby, type StandbyConfig } from "./standby";
 import { IpStack, type L3If, type StaticRoute } from "../ipstack";
 import { Port, type DeviceConfig, type DeviceKind } from "../network";
@@ -27,6 +28,8 @@ export interface RouterIfConfig extends OspfInterfaceSettings {
   dot1q?: number;
   native?: boolean;
   mac?: MAC;
+  /** Stored only for manual physical port overrides. Older saves have just mac. */
+  bia?: MAC;
   dhcpClient?: boolean;
   speed?: 10 | 100 | 1000;
   duplex?: "full" | "half";
@@ -41,6 +44,9 @@ export interface NatConfig {
 }
 
 export interface RouterConfig extends DeviceConfig {
+  etherSwitch?: SwitchConfig;
+  pvstDefault?: boolean;
+  ipv6CefDisabled?: boolean;
   /** Original FastEthernet ports mapped to the virtual Gigabit chassis. */
   fastEthernetPorts?: string[];
   hostname: string;
@@ -116,6 +122,53 @@ export class Router extends IosDevice {
   acl: AclEngine;
   natTable: NatEntry[] = [];
   private natPortNext = 1024;
+  fabric?: Switch;
+
+  /** Install only saved EtherSwitch hardware. No new node, external cable
+   * or routed uplink is invented. The chassis owns all physical ports. */
+  installModule(names: string[]): boolean {
+    if (this.fabric || !names.length || names.length > 32 || new Set(names).size !== names.length ||
+        names.some(n => !/^FastEthernet[0-9]{1,2}\/(?:[0-9]|1[0-5])$/.test(n) || this.port(n))) return false;
+    const ports = names.map(name => {
+      const p = new Port(this, name, shortIfName(name), "copper", 100);
+      p.mdi = "mdix";
+      this.ports.push(p);
+      this.ifCfg(name).shutdown = false;
+      return p;
+    });
+    this.fabric = new Switch(this.id, this.hostname, false, 0, { ports, stack: this.stack, standby: this.standby });
+    this.fabric.net = this.net;
+    this.fabric.powered = this.powered;
+    this.ifCfg("Vlan1");
+    this.applyConfig();
+    if (this.powered && this.net) this.fabric.start();
+    return true;
+  }
+
+  override trunkNative(p: Port) {
+    return this.fabric?.port(p.name) ? this.fabric.trunkNative(p) : undefined;
+  }
+
+  private applyModule() {
+    const sw = this.fabric;
+    if (!sw) return;
+    sw.cfg.hostname = this.hostname;
+    sw.cfg.svis = {};
+    for (const [name, c] of Object.entries(this.cfg.interfaces)) {
+      if (/^Vlan\d+$/.test(name)) sw.cfg.svis[Number(name.slice(4))] = c;
+    }
+    for (const p of sw.ports) {
+      const c = this.ifCfg(p.name), l2 = sw.portCfg(p);
+      l2.shutdown = c.shutdown;
+      l2.description = c.description;
+      l2.speed = c.speed ? String(c.speed) as typeof l2.speed : "auto";
+      l2.duplex = c.duplex ?? "auto";
+      sw.cfg.macs[p.name] = p.mac;
+    }
+    sw.applyConfig();
+    sw.l3Interfaces();
+  }
+
   private ifCache = new Map<string, L3If>();
 
   constructor(id: string, hostname: string, variant: RouterModel = "router") {
@@ -204,6 +257,28 @@ export class Router extends IosDevice {
     return this.port(name.split(".")[0]);
   }
 
+  setInterfaceMac(name: string, mac?: MAC) {
+    if (this.fabric && /^Vlan\d+$/.test(name)) {
+      this.ifCfg(name).mac = mac;
+      return;
+    }
+    const parent = this.parentPort(name);
+    if (!parent || this.fabric?.port(parent.name) || (parent.media !== "copper" && parent.media !== "fiber"))
+      throw new Error("Invalid input detected: Ethernet interface required");
+    const c = this.ifCfg(name);
+    if (name.includes(".")) {
+      // Removing a subinterface override resumes following the parent, even
+      // if the parent address is later changed.
+      c.mac = mac;
+    } else if (mac) {
+      c.bia ??= parent.mac;
+      c.mac = mac;
+    } else if (c.bia) {
+      c.mac = c.bia;
+      delete c.bia;
+    }
+  }
+
   ifSpeed(name: string): number {
     const c = this.cfg.interfaces[name];
     if (c?.bandwidth) return c.bandwidth / 1000;
@@ -235,6 +310,12 @@ export class Router extends IosDevice {
   l3Interfaces(): L3If[] {
     const out: L3If[] = [];
     for (const name of Object.keys(this.cfg.interfaces)) {
+      if (this.fabric?.port(name)) continue;
+      if (/^Vlan\d+$/.test(name) && this.fabric) {
+        const svi = this.fabric.l3Interfaces().find(v => v.name === name);
+        if (svi) out.push(svi);
+        continue;
+      }
       let i = this.ifCache.get(name);
       if (!i) {
         i = this.makeIf(name);
@@ -250,7 +331,8 @@ export class Router extends IosDevice {
     const self = this;
     const isLoop = /^loopback/i.test(name);
     const parent = isLoop ? undefined : this.parentPort(name);
-    if (!isLoop && !parent) return undefined;
+    const dormantSvi = /^Vlan\d+$/.test(name) && !this.fabric;
+    if (!isLoop && !parent && !dormantSvi) return undefined;
     const isSub = name.includes(".");
     const isSerial = parent?.media === "serial";
     return {
@@ -275,6 +357,7 @@ export class Router extends IosDevice {
         const c = self.cfg.interfaces[name];
         if (!c || c.shutdown) return false;
         if (isLoop) return true;
+        if (dormantSvi) return false;
         if (!parent!.isUp) return false;
         if (isSub && c.dot1q === undefined) return false;
         if (isSerial) return self.serialProtocolUp(parent!);
@@ -303,6 +386,7 @@ export class Router extends IosDevice {
       if (c.mac) p.mac = c.mac;
     }
     for (const k of [...this.ifCache.keys()]) if (!(k in this.cfg.interfaces)) this.ifCache.delete(k);
+    this.applyModule();
     this.stack.forwarding = this.cfg.ipRouting;
     this.stack.staticRoutes = this.cfg.routes;
     this.dhcpServer.enabled = this.cfg.serviceDhcp !== false;
@@ -320,6 +404,10 @@ export class Router extends IosDevice {
     if (port.media === "console") return;
     if (frame.dst === LLDP_MAC) {
       this.handleLldp(port, frame);
+      return;
+    }
+    if (this.fabric?.port(port.name)) {
+      this.fabric.receive(port, frame);
       return;
     }
     if (frame.type === "stp") return;
@@ -477,6 +565,11 @@ export class Router extends IosDevice {
 
   override start() {
     super.start();
+    if (this.fabric) {
+      this.fabric.net = this.net;
+      this.fabric.powered = true;
+      this.fabric.start();
+    }
     this.routing.start();
     this.standby.start();
     this.every(10000, () => {
@@ -487,6 +580,10 @@ export class Router extends IosDevice {
 
   override stop() {
     super.stop();
+    if (this.fabric) {
+      this.fabric.powered = false;
+      this.fabric.stop();
+    }
     this.stack.reset();
     this.standby.stop();
     this.dhcpServer.reset();
@@ -496,6 +593,7 @@ export class Router extends IosDevice {
 
   override onLinkChange(port: Port) {
     super.onLinkChange(port);
+    if (this.fabric?.port(port.name)) this.fabric.onLinkChange(port);
     if (port.media === "console") return;
     if (port.isUp) {
       this.schedule(5, () => {
@@ -508,11 +606,17 @@ export class Router extends IosDevice {
   serializeRunning(): DeviceConfig {
     const cfg = structuredClone({ ...this.cfg, hostname: this.hostname, ios: this.ios });
     for (const p of this.ports) if (p.media !== "console") cfg.interfaces[p.name] = { ...cfg.interfaces[p.name], mac: p.mac };
+    if (this.fabric) cfg.etherSwitch = this.fabric.serializeRunning() as SwitchConfig;
     return cfg;
   }
 
   loadRunning(cfg: DeviceConfig) {
     const c = structuredClone(cfg) as Partial<RouterConfig>;
+    if (c.etherSwitch) {
+      if (!this.fabric) this.installModule(Object.keys(c.etherSwitch.ports));
+      this.fabric?.loadRunning(c.etherSwitch);
+      delete c.etherSwitch;
+    }
     // serializeRunning records a MAC on every physical port. Restore imported
     // modules before defaultConfig and before the project reconnects the wires.
     for (const [name, saved] of Object.entries(c.interfaces ?? {}))
@@ -532,7 +636,8 @@ export class Router extends IosDevice {
   }
 
   factoryReset() {
-    const macs = new Map(this.ports.map((p) => [p.name, p.mac]));
+    this.fabric?.factoryReset();
+    const macs = new Map(this.ports.map((p) => [p.name, this.cfg.interfaces[p.name]?.bia ?? p.mac]));
     this.cfg = { ...this.defaultConfig(), fastEthernetPorts: this.cfg.fastEthernetPorts };
     this.ios = defaultIos();
     this.hostname = "Router";

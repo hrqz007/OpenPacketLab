@@ -1014,10 +1014,10 @@ export const IOS: Entry[] = [
 
   // ------------------------------------------------------------ Security features
   {
-    id: "ip-dhcp-snooping", platform: "ios", device: "switch", mode: "config", category: "Security features",
+    id: "ip-dhcp-snooping", sim: true, platform: "ios", device: "switch", mode: "config", category: "Security features",
     syntax: "ip dhcp snooping  ·  ip dhcp snooping vlan <list>  ·  interface: ip dhcp snooping trust", title: "Block rogue DHCP servers",
     summary: "Lets DHCP offers in only on trusted ports (the uplink toward the real server) and builds a binding table.",
-    explain: "Every port is untrusted once snooping is on; mark only the uplinks trust. Offers arriving on untrusted ports are dropped, which stops a rogue home router from handing out addresses. The binding table it builds (show ip dhcp snooping binding) feeds Dynamic ARP Inspection and IP Source Guard. If the switch inserts option 82 and the server rejects it, add no ip dhcp snooping information option.",
+    explain: "Select the protected VLANs and trust only ports toward a legitimate DHCP server. Server messages arriving on untrusted ports in those VLANs are dropped. Use show ip dhcp snooping binding to check learned leases. Option 82 and rate limiting are outside this model.",
     example: "SW1(config)# ip dhcp snooping\nSW1(config)# ip dhcp snooping vlan 10,20\nSW1(config)# interface gi0/1\nSW1(config-if)# ip dhcp snooping trust",
     output: "SW1# show ip dhcp snooping binding\nMacAddress          IpAddress        Lease(sec)  Type           VLAN  Interface\n00:50:79:66:68:01   192.168.10.11    86112       dhcp-snooping   10   FastEthernet0/1",
     diagram: D.topo([{ id: "s", kind: "switch", label: "SW1", x: 50, y: 12 }, { id: "d", kind: "server", label: "DHCP server", x: 12, y: 85, sub: "trusted uplink", tone: "green" }, { id: "r", kind: "router", label: "Rogue router", x: 88, y: 85, sub: "untrusted port", tone: "red" }], [{ a: "s", b: "d", bLabel: "Gi0/1 · trust", tone: "green" }, { a: "s", b: "r", bLabel: "Fa0/7 · offers dropped", tone: "red", blocked: true }], "DHCP snooping only accepts server messages on trusted ports, so a rogue DHCP server can't hand out bad gateways.", 96),

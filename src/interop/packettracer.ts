@@ -24,6 +24,8 @@ export interface ImportReport {
   skippedDevices: string[];
   skippedLinks: string[];
   unsupportedCommands: { device: string; command: string }[];
+  /** Saved inactive defaults are kept separate from supported runtime behavior. */
+  dormant?: { cefOff: number; pvstIdle: number };
   /** Physical PT port names, keyed by device ID and the mapped port name. */
   physicalPorts?: Record<string, Record<string, string>>;
   /** Ambiguous client flags. Local option values must not be copied into the public report. */
@@ -210,9 +212,11 @@ function portMap(dev: Device, ptNames: string[], serialSlots: Set<string>): Map<
 
   // Whatever is left (routers, odd models): pair remaining names with free ports of the same family, in order.
   const used = new Set(map.values());
-  const left = ptNames.filter((n) => !map.has(n)).sort((a, b) => naturalKey(a).localeCompare(naturalKey(b)));
+  // Never let a malformed module port borrow a routed interface, or vice versa.
+  const banks = dev instanceof Router ? new Set(dev.fabric?.ports.map(p => p.name.split("/")[0])) : new Set<string>();
+  const left = ptNames.filter((n) => !map.has(n) && !banks.has(n.split("/")[0])).sort((a, b) => naturalKey(a).localeCompare(naturalKey(b)));
   for (const family of ["eth", "serial"] as const) {
-    const free = ours.filter((o) => !used.has(o) && (family === "serial" ? /^Serial/.test(o) : /Ethernet|^Port/.test(o)));
+    const free = ours.filter((o) => !used.has(o) && !banks.has(o.split("/")[0]) && (family === "serial" ? /^Serial/.test(o) : /Ethernet|^Port/.test(o)));
     for (const n of left.filter((x) => (family === "serial" ? /^Serial/.test(x) : /Ethernet/.test(x)))) {
       let target = free.shift();
       // A modular chassis can have more serial ports than the base model.
@@ -230,6 +234,30 @@ function renameInterfaces(line: string, map: Map<string, string>): string {
   return line.replace(IF_RE, (whole, a: string, b: string) => map.get(a + b) ?? whole);
 }
 
+/** A routed FastEthernet ID by itself never creates a switchport. Require
+ * a matching saved module plus a slot in its stanzas, or the complete 16-port
+ * bank with explicit switchport configuration on a chassis without model tags. */
+function etherSwitchPorts(d: PtDevice, cfg: string[]): string[] {
+  const modules = descendants(d.engine, "MODEL").filter(n => /^(?:NM-ESW-16\d*|NM-16ESW(?:-[A-Z0-9]+)?)$/i.test(n.text.trim()));
+  const banks = new Map<number, Set<number>>();
+  let current: RegExpMatchArray | null = null;
+  for (const raw of cfg) {
+    const line = raw.trim();
+    if (/^(?:!|interface |end$)/i.test(line)) current = line.match(/^interface FastEthernet(\d{1,2})\/(\d{1,2})$/i);
+    if (!current || !/^switchport(?: |$)/i.test(line)) continue;
+    const slot = Number(current[1]), n = Number(current[2]);
+    if (n >= 16) continue;
+    if (!banks.has(slot)) banks.set(slot, new Set());
+    banks.get(slot)!.add(n);
+  }
+  const ports: string[] = [];
+  for (const [slot, listed] of banks) {
+    if (listed.size !== 16 && (!modules.length || modules.length < banks.size)) continue;
+    for (let i = 0; i < 16; i++) ports.push("FastEthernet" + slot + "/" + i);
+  }
+  return ports;
+}
+
 // ------------------------------------------------------------------ configs
 
 const SKIP = [/^!/, /^version\s/, /^end$/, /^Building configuration/, /^Current configuration/, /^\s*$/];
@@ -244,7 +272,7 @@ function applyIos(dev: IosDevice, cfg: string[], map: Map<string, string>, repor
   for (const [i, raw] of cfg.entries()) {
     const trimmed = raw.trim();
     // Never apply a rejected interface's commands to the preceding interface.
-    if (/^(?:!|interface |router |line |ip (?:route |nat (?:pool |inside source )|dhcp |access-list )|access-list |end$)/i.test(trimmed)) {
+    if (/^(?:!|interface |router |line |ip (?:route |nat (?:pool |inside source )|dhcp (?:pool |excluded-address |snooping(?:$| vlan ))|access-list )|access-list |end$)/i.test(trimmed)) {
       skipBlock = false;
       if (String(s.mode) !== "config") {
         s.input("end");
@@ -262,6 +290,11 @@ function applyIos(dev: IosDevice, cfg: string[], map: Map<string, string>, repor
     report.configLines++;
     const failed = /%\s*(Invalid|Incomplete|Ambiguous|Unrecognized|Unknown)/i.test(s.buffer.slice(before));
     if (failed) report.unsupportedCommands.push({ device: dev.hostname, command: line });
+    else if (dev instanceof Router) {
+      const defaults = report.dormant ??= { cefOff: 0, pvstIdle: 0 };
+      if (/^no ipv6 cef$/i.test(line) && dev.cfg.ipv6CefDisabled) defaults.cefOff++;
+      if (/^spanning-tree mode pvst$/i.test(line) && dev.cfg.pvstDefault && !dev.fabric) defaults.pvstIdle++;
+    }
     // Unsupported authentication/timers cannot be treated as a successful election.
     if (/^standby\b/i.test(line) && (failed || /\b(?:authentication|msec|delay)\b/i.test(line))
         && (dev instanceof Switch || dev instanceof Router)) {
@@ -313,7 +346,8 @@ function importPvst(net: Network, entries: PtDevice[], report: ImportReport) {
   const instances = new Set<number>();
   const switches = new Map<Switch, Map<number, number>>();
   for (const d of entries) {
-    const sw = net.devices.get("pt" + d.index);
+    const chassis = net.devices.get("pt" + d.index);
+    const sw = chassis instanceof Router ? chassis.fabric : chassis;
     if (!(sw instanceof Switch)) continue;
     const priorities = new Map<number, number>();
     switches.set(sw, priorities);
@@ -417,6 +451,10 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
     const id = `pt${d.index}`;
     if (kind === "ap" || kind === "firewall") variant = d.type;
     const dev = createDevice(kind, id, hostname, variant);
+    if (dev instanceof Router) {
+      const ports = etherSwitchPorts(d, cfg);
+      if (ports.length && !dev.installModule(ports)) report.notes.push(id + ": unsupported switch module layout.");
+    }
     dev.x = Math.round(d.x - minX + 80);
     dev.y = Math.round(d.y - minY + 80);
     dev.powered = d.powered;
@@ -443,6 +481,7 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
         dev.applyConfig();
       }
       (report.physicalPorts ??= {})[id] = source;
+      dev.loadPortNames(source);
     }
     byRef.set(d.ref || String(d.index), { pt: d, dev, map });
     if (d.ref) byRef.set(String(d.index), { pt: d, dev, map });
@@ -475,6 +514,12 @@ export function convertPacketTracerXml(xml: string, name = "Imported lab", optio
         report.notes.push(id + ": using model Auto-MDIX default, subject to port settings.");
       }
       dev.applyConfig();
+    }
+    if (dev instanceof Router && dev.fabric) {
+      for (const v of kids(child(d.engine, "VLANS"), "VLAN")) {
+        const vid = Number(v.attrs.number);
+        if (Number.isInteger(vid) && vid > 0 && vid < 4095) dev.fabric.cfg.vlans[vid] ??= "VLAN" + String(vid).padStart(4, "0");
+      }
     }
     if (dev instanceof IosDevice && cfg.length) {
       applyIos(dev, cfg, map, report, d);

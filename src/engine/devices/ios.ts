@@ -60,6 +60,23 @@ export interface LldpNeighbor {
 }
 
 export abstract class IosDevice extends Device {
+  // Physical labels survive config reloads, but never redirect a native port.
+  readonly importedPorts = new Map<string, string>();
+
+  loadPortNames(mapping: unknown) {
+    this.importedPorts.clear();
+    if (!mapping || typeof mapping !== "object") return;
+    const seen = new Set<string>();
+    for (const [target, original] of Object.entries(mapping)) {
+      if (typeof original !== "string" || !/^(?:(?:Fast|Gigabit|TenGigabit)?Ethernet|Serial)\d{1,3}(?:\/\d{1,3}){0,2}$/.test(original) ||
+          this.port(original) || this.port(target)?.name !== target ||
+          target.startsWith("Serial") !== original.startsWith("Serial")) continue;
+      if (seen.has(original)) this.importedPorts.delete(original);
+      else this.importedPorts.set(original, target);
+      seen.add(original);
+    }
+  }
+
   ios: IosCommon = defaultIos();
   startup?: DeviceConfig;
   neighbors = new Map<string, LldpNeighbor>();
@@ -149,11 +166,15 @@ export abstract class IosDevice extends Device {
   abstract factoryReset(): void;
 
   override serialize(): DeviceConfig {
-    return { running: this.serializeRunning(), startup: this.startup ? structuredClone(this.startup) : undefined };
+    return {
+      running: this.serializeRunning(), startup: this.startup ? structuredClone(this.startup) : undefined,
+      ...(this.importedPorts.size ? { physicalPorts: Object.fromEntries([...this.importedPorts].map(([label, target]) => [target, label])) } : {}),
+    };
   }
 
   override load(cfg: DeviceConfig) {
     if (cfg.running) this.loadRunning(cfg.running as DeviceConfig);
+    this.loadPortNames(cfg.physicalPorts);
     this.startup = cfg.startup ? structuredClone(cfg.startup as DeviceConfig) : undefined;
   }
 
