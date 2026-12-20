@@ -93,7 +93,7 @@ async def run_lab(pkt: bytes):
 
 运行 `npm run check`、`npm test`、`npm run build` 和 `npm run teaching:build`。仓库只提供合成测试。真实课堂项目和命令摘录保留在教师本地。
 
-继承的 OpenPacketLab 文件遵循 Apache-2.0 与上游 NOTICE。探针与对应测试从网络问辩适配，见 [MIT 许可](../scripts/teaching/PROBES-LICENSE)。
+继承的 OpenPacketLab 文件遵循 Apache-2.0 与上游 NOTICE。探针与对应测试从网络问辩适配，见 [MITNC-1.0 许可](../scripts/teaching/PROBES-LICENSE)。
 
 Copyright (c) 2026 包头师范学院-人工智能科研虚拟教研室、计算机网络课程教学团队
 

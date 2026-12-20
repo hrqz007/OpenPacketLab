@@ -1,4 +1,4 @@
-// Modified by BTTC Network Teaching Team (2026). See PROBES-LICENSE (MIT).
+// Modified by BTTC Network Teaching Team (2026). See PROBES-LICENSE (MITNC-1.0).
 // Offline OpenPacketLab experiment. Never configure ports, inject routes or
 // turn a static host into a DHCP client. The caller owns the transient network.
 import type { Network } from "../../src/engine/network";
